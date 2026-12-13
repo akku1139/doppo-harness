@@ -1,0 +1,786 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import crypto from "node:crypto";
+import path from "node:path";
+import readline from "node:readline";
+import { z } from "zod";
+import type { HarnessTool, ToolExecutionResult } from "../tools/registry.js";
+
+export interface McpServerConfig {
+  name: string;
+  command: string;
+  args: string[];
+  env?: Record<string, string>;
+  enabled: boolean;
+}
+
+export interface McpToolDescriptor {
+  name: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+}
+
+export type McpServerState = "disabled" | "connecting" | "ready" | "error";
+
+export interface McpServerStatus {
+  name: string;
+  command: string;
+  args: string[];
+  enabled: boolean;
+  state: McpServerState;
+  toolCount: number;
+  tools: string[];
+  error?: string;
+}
+
+const DEFAULT_CONNECT_TIMEOUT_MS = 25_000;
+const DEFAULT_TOOL_CALL_TIMEOUT_MS = 45_000;
+const MAX_TOOL_OUTPUT_CHARS = 24_000;
+const MAX_STDERR_CHARS = 1024;
+
+interface PendingRequest {
+  resolve: (value: unknown) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+function buildMcpChildEnv(
+  extraEnv?: Record<string, string>,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue;
+    const upper = k.toUpperCase();
+    if (upper.startsWith("DOPPO_") || upper.endsWith("_API_KEY")) {
+      continue;
+    }
+    env[k] = v;
+  }
+  if (extraEnv) {
+    for (const [k, v] of Object.entries(extraEnv)) {
+      env[k] = v;
+    }
+  }
+  return env;
+}
+
+const WINDOWS_SHELL_METACHARS = /[&|<>^%\r\n`]/;
+const MAX_TOOL_NAME_LEN = 64;
+
+function needsWindowsShell(command: string): boolean {
+  if (process.platform !== "win32") return false;
+  const base = path.basename(command).toLowerCase();
+  return /^(npx|npm|pnpm|yarn|bunx)(\.cmd|\.bat)?$/.test(base);
+}
+
+/**
+ * Kills a child process and its entire descendant tree so `npx -> node ->
+ * playwright-mcp -> Chromium` never leave orphan processes behind on Windows.
+ */
+function killProcessTree(child: ChildProcess): void {
+  const pid = child.pid;
+  if (pid && process.platform === "win32") {
+    try {
+      const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      killer.on("error", () => undefined);
+      killer.unref();
+    } catch {
+      // fall through to child.kill()
+    }
+  } else if (pid && process.platform !== "win32") {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      // fall through to child.kill()
+    }
+  }
+  try {
+    child.kill();
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Sanitizes an MCP server/tool identifier into a safe function-calling name
+ * matching `^[a-zA-Z0-9_-]+$`.
+ */
+export function sanitizeMcpIdentifier(raw: string): string {
+  const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "");
+  return cleaned || "tool";
+}
+
+/**
+ * Builds a deterministic, OpenAI-compatible (<= 64 char) tool name for an MCP
+ * server + tool pair, adding a short hash suffix when truncation is required.
+ */
+export function buildMcpToolName(serverName: string, toolName: string): string {
+  const raw = `mcp_${sanitizeMcpIdentifier(serverName)}_${sanitizeMcpIdentifier(toolName)}`;
+  if (raw.length <= MAX_TOOL_NAME_LEN) return raw;
+  const hash = crypto
+    .createHash("sha256")
+    .update(`${serverName}\0${toolName}`)
+    .digest("hex")
+    .slice(0, 8);
+  const prefix = raw.slice(0, MAX_TOOL_NAME_LEN - 9).replace(/_+$/, "");
+  return `${prefix}_${hash}`;
+}
+
+/**
+ * Converts a subset of JSON Schema (as returned by MCP `tools/list`) into a
+ * Zod schema compatible with Vercel AI SDK tool definitions.
+ */
+export function jsonSchemaToZod(schema: unknown): z.ZodTypeAny {
+  if (!schema || typeof schema !== "object") {
+    return z.unknown();
+  }
+  const s = schema as Record<string, unknown>;
+  const description = typeof s.description === "string" ? s.description : undefined;
+
+  let out: z.ZodTypeAny;
+  let nullable = false;
+
+  if (Array.isArray(s.anyOf) && s.anyOf.length > 0) {
+    const branches = s.anyOf.map((sub) => jsonSchemaToZod(sub));
+    out =
+      branches.length >= 2
+        ? z.union(branches as [z.ZodTypeAny, z.ZodTypeAny, ...z.ZodTypeAny[]])
+        : branches[0] ?? z.unknown();
+  } else if (Array.isArray(s.oneOf) && s.oneOf.length > 0) {
+    const branches = s.oneOf.map((sub) => jsonSchemaToZod(sub));
+    out =
+      branches.length >= 2
+        ? z.union(branches as [z.ZodTypeAny, z.ZodTypeAny, ...z.ZodTypeAny[]])
+        : branches[0] ?? z.unknown();
+  } else if (Array.isArray(s.enum) && s.enum.length > 0) {
+    const strings = s.enum.filter((v): v is string => typeof v === "string");
+    if (strings.length === s.enum.length && strings.length >= 1) {
+      out = z.enum(strings as [string, ...string[]]);
+    } else {
+      const literals = s.enum
+        .filter(
+          (v): v is string | number | boolean =>
+            typeof v === "string" || typeof v === "number" || typeof v === "boolean",
+        )
+        .map((v) => z.literal(v));
+      out =
+        literals.length >= 2
+          ? z.union(literals as [z.ZodLiteral<any>, z.ZodLiteral<any>, ...z.ZodLiteral<any>[]])
+          : literals.length === 1
+            ? literals[0]
+            : z.unknown();
+    }
+  } else {
+    if (Array.isArray(s.type) && s.type.includes("null")) {
+      nullable = true;
+    }
+    const rawType = Array.isArray(s.type)
+      ? s.type.find((t) => t !== "null")
+      : s.type;
+
+    switch (rawType) {
+      case "string":
+        out = z.string();
+        break;
+      case "number":
+        out = z.number();
+        break;
+      case "integer":
+        out = z.number().int();
+        break;
+      case "boolean":
+        out = z.boolean();
+        break;
+      case "array":
+        out = z.array(jsonSchemaToZod(s.items));
+        break;
+      case "object": {
+        const props =
+          s.properties && typeof s.properties === "object"
+            ? (s.properties as Record<string, unknown>)
+            : {};
+        const required = new Set(
+          Array.isArray(s.required)
+            ? s.required.filter((k): k is string => typeof k === "string")
+            : [],
+        );
+        const shape: Record<string, z.ZodTypeAny> = {};
+        for (const [key, propSchema] of Object.entries(props)) {
+          const propZod = jsonSchemaToZod(propSchema);
+          shape[key] = required.has(key) ? propZod : propZod.optional();
+        }
+        // Keep plain z.object without .passthrough() so Gemini-compatible
+        // endpoints never reject unexpected additionalProperties schemas.
+        out = z.object(shape);
+        break;
+      }
+      case "null":
+        out = z.null();
+        break;
+      default:
+        out = z.unknown();
+        break;
+    }
+  }
+
+  if (nullable) {
+    out = out.nullable();
+  }
+  return description ? out.describe(description) : out;
+}
+
+function topLevelInputSchema(schema: unknown): z.ZodTypeAny {
+  if (
+    schema &&
+    typeof schema === "object" &&
+    ((schema as Record<string, unknown>).type === "object" ||
+      typeof (schema as Record<string, unknown>).properties === "object")
+  ) {
+    return jsonSchemaToZod({ ...(schema as Record<string, unknown>), type: "object" });
+  }
+  return z.object({});
+}
+
+function formatMcpCallResult(result: unknown): ToolExecutionResult {
+  if (!result || typeof result !== "object") {
+    return { ok: true, output: String(result ?? "(empty)") };
+  }
+  const obj = result as Record<string, unknown>;
+  const isError = obj.isError === true;
+  const content = Array.isArray(obj.content) ? obj.content : null;
+
+  let text: string;
+  if (content && content.length > 0) {
+    const parts: string[] = [];
+    for (const item of content) {
+      if (!item || typeof item !== "object") continue;
+      const block = item as Record<string, unknown>;
+      if (block.type === "text" && typeof block.text === "string") {
+        parts.push(block.text);
+      } else if (block.type === "image") {
+        const mime = typeof block.mimeType === "string" ? block.mimeType : "image/*";
+        const dataLen = typeof block.data === "string" ? block.data.length : 0;
+        parts.push(`[image: ${mime}, base64=${dataLen} chars]`);
+      } else if (block.type === "resource" && block.resource && typeof block.resource === "object") {
+        const res = block.resource as Record<string, unknown>;
+        if (typeof res.text === "string") {
+          parts.push(res.text);
+        } else if (typeof res.uri === "string") {
+          parts.push(`[resource: ${res.uri}]`);
+        }
+      } else {
+        parts.push(JSON.stringify(block));
+      }
+    }
+    text = parts.join("\n").trim() || "(empty)";
+  } else {
+    text = JSON.stringify(obj);
+  }
+
+  if (text.length > MAX_TOOL_OUTPUT_CHARS) {
+    text = `${text.slice(0, MAX_TOOL_OUTPUT_CHARS)}\n... [truncated at ${MAX_TOOL_OUTPUT_CHARS} chars]`;
+  }
+
+  return { ok: !isError, output: text };
+}
+
+/**
+ * Minimal zero-dependency stdio JSON-RPC 2.0 client for a single MCP server.
+ */
+export class McpStdioClient {
+  private child: ChildProcess | null = null;
+  private rl: readline.Interface | null = null;
+  private nextId = 1;
+  private readonly pending = new Map<number, PendingRequest>();
+  private stderrTail = "";
+  private closed = false;
+  private cachedTools: McpToolDescriptor[] = [];
+
+  constructor(
+    private readonly config: McpServerConfig,
+    private readonly onUnexpectedExit?: (reason: string) => void,
+  ) {}
+
+  get tools(): McpToolDescriptor[] {
+    return this.cachedTools;
+  }
+
+  async connect(timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS): Promise<McpToolDescriptor[]> {
+    if (this.closed) {
+      throw new Error(`MCP client ${this.config.name} is already closed`);
+    }
+
+    const useShell = needsWindowsShell(this.config.command);
+    if (useShell) {
+      if (WINDOWS_SHELL_METACHARS.test(this.config.command)) {
+        throw new Error(
+          `MCP server ${this.config.name}: command contains disallowed shell metacharacters`,
+        );
+      }
+      for (const arg of this.config.args) {
+        if (WINDOWS_SHELL_METACHARS.test(arg)) {
+          throw new Error(
+            `MCP server ${this.config.name}: argument contains disallowed shell metacharacters`,
+          );
+        }
+      }
+    }
+
+    const spawnArgs = useShell
+      ? this.config.args.map((a) => (/\s/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a))
+      : this.config.args;
+
+    const child = spawn(this.config.command, spawnArgs, {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: buildMcpChildEnv(this.config.env),
+      windowsHide: true,
+      shell: useShell,
+      detached: process.platform !== "win32",
+    });
+    this.child = child;
+
+    child.stderr?.on("data", (chunk: Buffer) => {
+      this.stderrTail = (this.stderrTail + chunk.toString("utf8")).slice(-MAX_STDERR_CHARS);
+    });
+
+    const failAll = (reason: string): void => {
+      for (const [id, req] of this.pending.entries()) {
+        clearTimeout(req.timer);
+        this.pending.delete(id);
+        req.reject(new Error(reason));
+      }
+    };
+
+    child.on("error", (err) => {
+      const reason = `MCP server ${this.config.name} process error: ${err.message}`;
+      failAll(reason);
+      if (!this.closed) this.onUnexpectedExit?.(reason);
+    });
+
+    child.on("exit", (code, signal) => {
+      const detail = this.stderrTail.trim() ? ` (${this.stderrTail.trim()})` : "";
+      const reason = `MCP server ${this.config.name} exited (code=${code ?? "null"}, signal=${signal ?? "null"})${detail}`;
+      failAll(reason);
+      if (!this.closed) this.onUnexpectedExit?.(reason);
+    });
+
+    if (!child.stdout || !child.stdin) {
+      this.close();
+      throw new Error(`MCP server ${this.config.name} missing stdio pipes`);
+    }
+
+    this.rl = readline.createInterface({ input: child.stdout });
+    this.rl.on("line", (line) => {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("{")) return;
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(trimmed) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      // Distinguish server-initiated JSON-RPC requests (`method` + `id`) from
+      // responses to our own requests so colliding ids never confuse pending calls.
+      if (typeof msg.method === "string") {
+        if (msg.id !== undefined && msg.id !== null && this.child?.stdin && !this.child.stdin.destroyed) {
+          try {
+            this.child.stdin.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                error: { code: -32601, message: `Method not supported: ${msg.method}` },
+              })}\n`,
+            );
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+      if (typeof msg.id !== "number") return;
+      const pending = this.pending.get(msg.id);
+      if (!pending) return;
+      clearTimeout(pending.timer);
+      this.pending.delete(msg.id);
+      if (msg.error && typeof msg.error === "object") {
+        const errObj = msg.error as Record<string, unknown>;
+        const message =
+          typeof errObj.message === "string"
+            ? errObj.message
+            : JSON.stringify(errObj);
+        pending.reject(new Error(`MCP error: ${message}`));
+      } else {
+        pending.resolve(msg.result);
+      }
+    });
+
+    try {
+      await this.request(
+        "initialize",
+        {
+          protocolVersion: "2024-11-05",
+          capabilities: {},
+          clientInfo: { name: "doppo-harness", version: "0.6.0" },
+        },
+        timeoutMs,
+      );
+      this.notify("notifications/initialized", {});
+      const listResult = (await this.request("tools/list", {}, timeoutMs)) as
+        | { tools?: unknown[] }
+        | undefined;
+      const rawTools = Array.isArray(listResult?.tools) ? listResult.tools : [];
+      this.cachedTools = rawTools
+        .filter((t): t is Record<string, unknown> => Boolean(t) && typeof t === "object")
+        .filter((t) => typeof t.name === "string" && t.name.trim().length > 0)
+        .map((t) => ({
+          name: String(t.name),
+          description: typeof t.description === "string" ? t.description : undefined,
+          inputSchema:
+            t.inputSchema && typeof t.inputSchema === "object"
+              ? (t.inputSchema as Record<string, unknown>)
+              : undefined,
+        }));
+      return this.cachedTools;
+    } catch (err) {
+      this.close();
+      throw err;
+    }
+  }
+
+  async callTool(
+    toolName: string,
+    args: unknown,
+    abortSignal?: AbortSignal,
+    timeoutMs = DEFAULT_TOOL_CALL_TIMEOUT_MS,
+  ): Promise<ToolExecutionResult> {
+    if (this.closed || !this.child || this.child.exitCode !== null) {
+      return { ok: false, output: `ERROR: MCP server ${this.config.name} is not connected` };
+    }
+    if (abortSignal?.aborted) {
+      return { ok: false, output: "ERROR: tool call aborted" };
+    }
+
+    try {
+      const result = await this.request(
+        "tools/call",
+        { name: toolName, arguments: args && typeof args === "object" ? args : {} },
+        timeoutMs,
+        abortSignal,
+      );
+      return formatMcpCallResult(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { ok: false, output: `ERROR: ${msg}` };
+    }
+  }
+
+  private notify(method: string, params: Record<string, unknown>): void {
+    if (!this.child?.stdin || this.child.stdin.destroyed) return;
+    const payload = JSON.stringify({ jsonrpc: "2.0", method, params });
+    this.child.stdin.write(`${payload}\n`);
+  }
+
+  private request(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs: number,
+    abortSignal?: AbortSignal,
+  ): Promise<unknown> {
+    return new Promise((resolve, reject) => {
+      if (!this.child?.stdin || this.child.stdin.destroyed) {
+        reject(new Error(`MCP server ${this.config.name} stdin is closed`));
+        return;
+      }
+      const id = this.nextId++;
+      let onAbort: (() => void) | undefined;
+
+      const cleanup = () => {
+        if (onAbort && abortSignal) {
+          abortSignal.removeEventListener("abort", onAbort);
+        }
+      };
+
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        cleanup();
+        reject(new Error(`MCP request ${method} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      timer.unref?.();
+
+      if (abortSignal) {
+        onAbort = () => {
+          const entry = this.pending.get(id);
+          if (!entry) return;
+          clearTimeout(entry.timer);
+          this.pending.delete(id);
+          cleanup();
+          reject(new Error(`MCP request ${method} aborted`));
+        };
+        abortSignal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      this.pending.set(id, {
+        resolve: (value) => {
+          cleanup();
+          resolve(value);
+        },
+        reject: (err) => {
+          cleanup();
+          reject(err);
+        },
+        timer,
+      });
+
+      const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+      try {
+        this.child.stdin.write(`${payload}\n`);
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        cleanup();
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    for (const [id, req] of this.pending.entries()) {
+      clearTimeout(req.timer);
+      this.pending.delete(id);
+      req.reject(new Error(`MCP server ${this.config.name} closed`));
+    }
+    try {
+      this.rl?.close();
+    } catch {
+      // ignore
+    }
+    this.rl = null;
+    if (this.child) {
+      try {
+        this.child.stdin?.end();
+      } catch {
+        // ignore
+      }
+      killProcessTree(this.child);
+      this.child = null;
+    }
+  }
+}
+
+interface ManagedServerEntry {
+  config: McpServerConfig;
+  signature: string;
+  state: McpServerState;
+  client: McpStdioClient | null;
+  connectPromise: Promise<void> | null;
+  tools: HarnessTool<unknown>[];
+  error?: string;
+}
+
+function configSignature(cfg: McpServerConfig): string {
+  return JSON.stringify({
+    name: cfg.name,
+    command: cfg.command,
+    args: cfg.args,
+    env: cfg.env ?? {},
+    enabled: cfg.enabled,
+  });
+}
+
+/**
+ * Lifecycle manager for configured stdio MCP servers.
+ *
+ * Connections start asynchronously so the HTTP server never blocks startup;
+ * `/api/run` calls `waitUntilReady()` briefly and snapshots `getTools()` once
+ * per run so tool definitions remain byte-identical for the provider prefix cache.
+ */
+export class McpManager {
+  private readonly entries = new Map<string, ManagedServerEntry>();
+  private readonly connectTimeoutMs: number;
+  private readonly onError?: (serverName: string, message: string) => void;
+
+  constructor(options?: {
+    connectTimeoutMs?: number;
+    onError?: (serverName: string, message: string) => void;
+  }) {
+    this.connectTimeoutMs = options?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    this.onError = options?.onError;
+  }
+
+  syncConfigs(configs: McpServerConfig[], options?: { forceRestartErrored?: boolean }): void {
+    const nextNames = new Set(configs.map((c) => c.name));
+
+    // Close removed servers.
+    for (const [name, entry] of this.entries.entries()) {
+      if (!nextNames.has(name)) {
+        entry.client?.close();
+        this.entries.delete(name);
+      }
+    }
+
+    for (const cfg of configs) {
+      const sig = configSignature(cfg);
+      const existing = this.entries.get(cfg.name);
+      if (
+        existing &&
+        existing.signature === sig &&
+        !(options?.forceRestartErrored && existing.state === "error")
+      ) {
+        continue;
+      }
+      // Close replaced server if any.
+      existing?.client?.close();
+
+      if (!cfg.enabled) {
+        this.entries.set(cfg.name, {
+          config: cfg,
+          signature: sig,
+          state: "disabled",
+          client: null,
+          connectPromise: null,
+          tools: [],
+        });
+        continue;
+      }
+
+      const entry: ManagedServerEntry = {
+        config: cfg,
+        signature: sig,
+        state: "connecting",
+        client: null,
+        connectPromise: null,
+        tools: [],
+      };
+      const client = new McpStdioClient(cfg, (reason) => {
+        if (this.entries.get(cfg.name) !== entry) return;
+        entry.state = "error";
+        entry.error = reason;
+        entry.tools = [];
+        this.onError?.(cfg.name, reason);
+      });
+      entry.client = client;
+      this.entries.set(cfg.name, entry);
+
+      entry.connectPromise = client
+        .connect(this.connectTimeoutMs)
+        .then((descriptors) => {
+          // Guard against stale promise if config changed while connecting.
+          if (this.entries.get(cfg.name) !== entry) {
+            client.close();
+            return;
+          }
+          entry.state = "ready";
+          entry.error = undefined;
+          const usedNames = new Set<string>();
+          entry.tools = descriptors
+            .slice()
+            .sort((a, b) => a.name.localeCompare(b.name))
+            .map((desc) => {
+              let registeredName = buildMcpToolName(cfg.name, desc.name);
+              if (usedNames.has(registeredName)) {
+                const hash = crypto
+                  .createHash("sha256")
+                  .update(`${cfg.name}\0${desc.name}\0${usedNames.size}`)
+                  .digest("hex")
+                  .slice(0, 6);
+                registeredName = `${registeredName.slice(0, MAX_TOOL_NAME_LEN - 7)}_${hash}`;
+              }
+              usedNames.add(registeredName);
+              const toolDesc = desc.description
+                ? `[MCP:${cfg.name}] ${desc.description}`
+                : `[MCP:${cfg.name}] ${desc.name}`;
+              return {
+                name: registeredName,
+                description: toolDesc,
+                inputSchema: topLevelInputSchema(desc.inputSchema),
+                async execute(args, ctx) {
+                  return client.callTool(desc.name, args, ctx.abortSignal);
+                },
+              } satisfies HarnessTool<unknown>;
+            });
+        })
+        .catch((err) => {
+          if (this.entries.get(cfg.name) !== entry) return;
+          const msg = err instanceof Error ? err.message : String(err);
+          entry.state = "error";
+          entry.error = msg;
+          entry.tools = [];
+          this.onError?.(cfg.name, msg);
+        });
+    }
+  }
+
+  /**
+   * Re-syncs configs and forces reconnection for any enabled server currently
+   * in `error` state (e.g. after a crash or transient startup failure).
+   */
+  reloadConfigs(configs: McpServerConfig[]): void {
+    this.syncConfigs(configs, { forceRestartErrored: true });
+  }
+
+  /**
+   * Waits up to `timeoutMs` for any currently-connecting MCP servers to settle.
+   * Never throws; servers that fail or time out remain in their error/connecting state.
+   */
+  async waitUntilReady(timeoutMs = 5_000): Promise<void> {
+    const pending: Promise<void>[] = [];
+    for (const entry of this.entries.values()) {
+      if (entry.state === "connecting" && entry.connectPromise) {
+        pending.push(entry.connectPromise);
+      }
+    }
+    if (pending.length === 0) return;
+
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled(pending),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Returns all tools from currently ready MCP servers in deterministic name order.
+   */
+  getTools(): HarnessTool<unknown>[] {
+    const all: HarnessTool<unknown>[] = [];
+    const sortedNames = Array.from(this.entries.keys()).sort();
+    for (const name of sortedNames) {
+      const entry = this.entries.get(name);
+      if (entry?.state === "ready") {
+        all.push(...entry.tools);
+      }
+    }
+    return all;
+  }
+
+  getStatus(): McpServerStatus[] {
+    return Array.from(this.entries.values()).map((entry) => ({
+      name: entry.config.name,
+      command: entry.config.command,
+      args: [...entry.config.args],
+      enabled: entry.config.enabled,
+      state: entry.state,
+      toolCount: entry.tools.length,
+      tools: entry.tools.map((t) => t.name),
+      ...(entry.error ? { error: entry.error } : {}),
+    }));
+  }
+
+  closeAll(): void {
+    for (const entry of this.entries.values()) {
+      entry.client?.close();
+    }
+    this.entries.clear();
+  }
+}

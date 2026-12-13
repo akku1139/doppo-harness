@@ -1,0 +1,550 @@
+<!doctype html>
+<html lang="ja" data-theme="sky-day">
+<head>
+  <meta charset="utf-8">
+  <script>
+    // Restore the sky theme before first paint so the gradient never flashes.
+    try {
+      document.documentElement.dataset.theme =
+        localStorage.getItem("doppo:theme") === "sky-twilight" ? "sky-twilight" : "sky-day";
+    } catch {
+      document.documentElement.dataset.theme = "sky-day";
+    }
+  </script>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>doppo — local agent harness</title>
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+
+  <link rel="icon" href="data:,">
+  <link id="hljsThemeCss" rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github.min.css">
+  <link rel="stylesheet" href="/styles.css">
+  <link id="user-custom-css" rel="stylesheet" href="/api/theme/custom.css">
+
+  <script defer src="https://cdn.jsdelivr.net/npm/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/marked@14.1.2/marked.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/dompurify@3.1.7/dist/purify.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.10.0/build/highlight.min.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- ================= Left: channels ================= -->
+    <aside class="sidebar" id="threadSidebar">
+      <div class="sidebar-brand">
+        <div class="brand-logo">
+          <i data-lucide="terminal" width="15" height="15"></i>
+        </div>
+        <div class="brand-text">
+          <div class="brand-name">doppo</div>
+          <div class="brand-sub">LOCAL AGENT HARNESS</div>
+        </div>
+      </div>
+
+      <div class="sidebar-new">
+        <button class="new-thread-btn" id="newThreadBtn" type="button">
+          <i data-lucide="plus" width="14" height="14"></i>
+          <span>新規スレッド</span>
+        </button>
+      </div>
+
+      <div class="sidebar-category" id="workspaceCategory">
+        <button class="category-head" id="workspaceCategoryToggle" type="button" aria-expanded="true">
+          <i data-lucide="chevron-down" class="category-chevron" width="12" height="12"></i>
+          <span class="category-name" id="sidebarWorkspaceName">workspace</span>
+          <span class="category-count" id="sidebarThreadCount">0</span>
+        </button>
+        <nav class="thread-list" id="threadList"></nav>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="sidebar-status">
+          <span class="sidebar-status-dot" id="sidebarStatusDot" data-state="idle"></span>
+          <span class="sidebar-status-text" id="sidebarStatusText">待機中</span>
+        </div>
+        <div class="sidebar-footer-meta">
+          <span class="footer-meta-label">WS</span>
+          <span class="footer-meta-value" id="sidebarWsFooterName">workspace</span>
+        </div>
+        <div class="sidebar-footer-meta">
+          <span class="footer-meta-label">MODE</span>
+          <span class="footer-meta-value" id="sidebarModeText">APPROVAL</span>
+        </div>
+        <button class="sidebar-settings-btn" id="openSettingsBtn" type="button">
+          <i data-lucide="settings-2" width="14" height="14"></i>
+          <span>設定</span>
+        </button>
+        <div class="sidebar-version" id="sidebarVersion">doppo</div>
+      </div>
+    </aside>
+
+    <!-- ================= Center: channel + timeline ================= -->
+    <main class="workspace">
+      <header class="topbar">
+        <button class="icon-btn" id="toggleSidebarBtn" type="button" title="チャンネル一覧">
+          <i data-lucide="panel-left" width="16" height="16"></i>
+        </button>
+
+        <div class="thread-heading">
+          <span class="thread-hash">#</span>
+          <span class="thread-name" id="threadTitle">新しいスレッド</span>
+        </div>
+
+        <span class="status-pill" id="statusPill" data-state="idle">
+          <span class="status-dot" id="statusDot"></span>
+          <span id="statusText">待機中</span>
+        </span>
+
+        <div class="topbar-spacer"></div>
+
+        <div class="badge-row">
+          <span class="badge badge-clickable" id="badgeModel" role="button" tabindex="0" title="モデル（クリックでモデル設定を開く）" aria-label="モデル設定を開く">
+            <i data-lucide="cpu" width="12" height="12"></i>
+            <span class="badge-value" id="badgeModelText">-</span>
+          </span>
+          <span class="badge" id="badgeTurn" title="現在ターン / 最大ステップ">
+            <span class="badge-label">Turn</span>
+            <span class="badge-value num" id="badgeTurnText">00 / 60</span>
+          </span>
+          <span class="badge" id="badgeTokens" title="累計トークン（ホバーで内訳）" tabindex="0" aria-describedby="badgeTokensTip">
+            <span class="badge-value accent num" id="badgeTokensText">0</span>
+            <span class="badge-label">tok</span>
+            <span class="badge-cache" id="badgeCacheText"></span>
+            <span class="badge-tooltip" id="badgeTokensTip" role="tooltip">
+              <span class="tt-row"><span class="tt-label">入力合計</span><span class="tt-value" id="ttInput">0</span></span>
+              <span class="tt-row"><span class="tt-label">出力合計</span><span class="tt-value" id="ttOutput">0</span></span>
+              <span class="tt-row"><span class="tt-label">キャッシュヒット</span><span class="tt-value" id="ttCache">—</span></span>
+              <span class="tt-row"><span class="tt-label">キャッシュ率</span><span class="tt-value" id="ttCacheRate">—</span></span>
+              <span class="tt-row"><span class="tt-label">実質新規入力</span><span class="tt-value" id="ttNewInput">0</span></span>
+              <span class="tt-row tt-total"><span class="tt-label">合計</span><span class="tt-value" id="ttTotal">0</span></span>
+            </span>
+          </span>
+          <span class="badge" id="badgeCircuit" data-state="ok" title="サーキットブレーカー">
+            <i data-lucide="shield-check" width="12" height="12"></i>
+            <span id="badgeCircuitText">CB OK</span>
+          </span>
+        </div>
+
+        <button class="mode-toggle" id="applyModeToggle" type="button" data-mode="approval" title="本番反映モード（クリックで切替）">APPROVAL</button>
+
+        <button class="icon-btn danger" id="headerStopBtn" type="button" title="停止" aria-label="停止">
+          <i data-lucide="square" width="14" height="14"></i>
+        </button>
+        <button class="icon-btn" id="resetBtn" type="button" title="このスレッドをクリア">
+          <i data-lucide="rotate-ccw" width="16" height="16"></i>
+        </button>
+        <button class="icon-btn" id="themeToggle" type="button" title="空のテーマを切替（sky-day / sky-twilight）" aria-label="空のテーマを切替">
+          <i data-lucide="sun-medium" width="16" height="16" id="themeToggleIcon"></i>
+        </button>
+        <button class="icon-btn" id="toggleInspectorBtn" type="button" title="右パネル開閉" aria-pressed="false">
+          <i data-lucide="panel-right" width="16" height="16"></i>
+        </button>
+      </header>
+
+      <section class="timeline" id="log">
+        <div class="timeline-inner" id="timelineInner">
+          <div class="empty-state" id="emptyState">
+            <div class="empty-hero">
+              <div class="empty-logo">
+                <i data-lucide="terminal" width="22" height="22"></i>
+              </div>
+              <h1 class="empty-title">何を作りましょうか？</h1>
+              <p class="empty-sub">
+                シェルとファイル操作を備えた自律コーディングエージェントです。<code>find_files</code> /
+                <code>grep_search</code> で高速に調査し、最小差分で編集します。
+              </p>
+            </div>
+
+            <div class="quick-grid">
+              <button class="quick-card" type="button" data-quick-prompt="作業ディレクトリのファイル構成とプロジェクトの概要を調べて簡潔にまとめてください。">
+                <span class="quick-emoji">📂</span>
+                <div>
+                  <div class="quick-title">プロジェクト構成を調べる</div>
+                  <div class="quick-desc">ファイル一覧と概要を把握</div>
+                </div>
+              </button>
+              <button class="quick-card" type="button" data-quick-prompt="現在のコードにバグ・型エラー・構文エラーがないかチェックして、問題があれば修正案を示してください。">
+                <span class="quick-emoji">🔍</span>
+                <div>
+                  <div class="quick-title">コードをレビューする</div>
+                  <div class="quick-desc">バグや問題箇所を点検</div>
+                </div>
+              </button>
+              <button class="quick-card" type="button" data-quick-prompt="現在のプロジェクト構成を読み取って、セットアップ手順と使い方をまとめた README.md を作成してください。">
+                <span class="quick-emoji">📝</span>
+                <div>
+                  <div class="quick-title">README を作成する</div>
+                  <div class="quick-desc">構成・起動方法をドキュメント化</div>
+                </div>
+              </button>
+              <button class="quick-card" type="button" data-quick-prompt="テストやビルドコマンドを実行して、現在の動作状態と失敗箇所があれば報告してください。">
+                <span class="quick-emoji">🧪</span>
+                <div>
+                  <div class="quick-title">テスト・ビルドを実行</div>
+                  <div class="quick-desc">自動検証を実行して確認</div>
+                </div>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <footer class="composer-wrap">
+        <div class="composer">
+          <div class="workspace-menu hidden" id="workspaceMenu">
+            <div class="ws-menu-head">
+              <div class="ws-menu-title">Active Workspace</div>
+              <div class="ws-menu-path" id="wsCurrentPathLabel"></div>
+            </div>
+            <div class="ws-menu-list" id="wsProjectList"></div>
+            <div class="ws-menu-actions">
+              <button class="ws-menu-action" id="wsCreateBtn" type="button">
+                <i data-lucide="folder-plus" width="15" height="15"></i>
+                <span>新規プロジェクト作成</span>
+              </button>
+              <button class="ws-menu-action" id="wsSelectLocalBtn" type="button">
+                <i data-lucide="folder-open" width="15" height="15"></i>
+                <span>ローカルフォルダを開く</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="composer-model-menu hidden" id="composerModelMenu" role="dialog" aria-label="モデル・Effort クイック選択">
+            <div class="cm-head">
+              <div class="cm-providers" id="composerModelProviders"></div>
+              <button class="cm-manage-btn" id="composerModelManageBtn" type="button" title="APIキー接続やローカル設定を開く">設定…</button>
+            </div>
+            <div class="cm-search-wrap">
+              <input class="cm-search" id="composerModelSearch" type="search" placeholder="モデルを検索…" autocomplete="off">
+            </div>
+            <div class="cm-list" id="composerModelList"></div>
+            <div class="cm-effort-bar hidden" id="composerModelEffortBar">
+              <span class="cm-effort-label">Effort</span>
+              <div class="cm-efforts" id="composerModelEfforts"></div>
+            </div>
+          </div>
+
+          <div class="slash-menu hidden" id="slashMenu" role="listbox" aria-label="スラッシュコマンド補完"></div>
+
+          <div class="composer-todo hidden" id="composerTodo" aria-label="タスク進捗">
+            <div class="composer-todo-head" id="composerTodoHead" role="button" tabindex="0" aria-expanded="true">
+              <span class="composer-todo-dot" id="composerTodoDot" data-state="idle"></span>
+              <span class="composer-todo-count" id="composerTodoCount">TODO 0/0</span>
+              <span class="composer-todo-current" id="composerTodoCurrent"></span>
+              <span class="composer-todo-bar" aria-hidden="true">
+                <span class="composer-todo-fill" id="composerTodoFill"></span>
+              </span>
+              <i data-lucide="chevron-down" class="composer-todo-chevron" width="13" height="13"></i>
+            </div>
+            <div class="composer-todo-list" id="composerTodoList"></div>
+          </div>
+
+          <div class="composer-box">
+            <textarea class="composer-input" id="input" rows="1"
+              placeholder="エージェントへの指示を入力…（/ でコマンド補完 / Enter で送信）"></textarea>
+            <div class="composer-bar">
+              <div class="composer-left">
+                <button class="ws-trigger" id="workspaceTriggerBtn" type="button" title="作業プロジェクトを切り替え">
+                  <i data-lucide="folder-git-2" width="13" height="13"></i>
+                  <span class="ws-name" id="workspaceTriggerName">workspace</span>
+                  <i data-lucide="chevron-up" class="ws-chevron" width="12" height="12"></i>
+                </button>
+                <button class="composer-model-trigger" id="composerModelTriggerBtn" type="button" aria-haspopup="true" aria-expanded="false" title="モデル・Effort を切り替え">
+                  <i data-lucide="cpu" width="13" height="13"></i>
+                  <span class="composer-model-name" id="composerModelName">model</span>
+                  <span class="composer-model-sep hidden" id="composerModelSep">·</span>
+                  <span class="composer-model-effort hidden" id="composerModelEffort"></span>
+                  <i data-lucide="chevron-up" class="ws-chevron" width="12" height="12"></i>
+                </button>
+                <span class="protocol-badge" id="composerProtocol">openai</span>
+                <button class="mcp-toggle" id="playwrightToggleBtn" type="button" data-enabled="true" aria-pressed="true" title="Playwright MCP（ブラウザ操作ツール）の ON/OFF — ブラウザ不要時は OFF にするとトークンを節約できます">
+                  <span class="mcp-toggle-dot" aria-hidden="true"></span>
+                  <span>Playwright</span>
+                </button>
+                <span class="composer-hint">Enter 送信 · Shift+Enter 改行</span>
+              </div>
+              <button class="send-btn" id="sendOrStopBtn" type="button" disabled data-mode="send">
+                <i data-lucide="arrow-up" width="15" height="15"></i>
+                <span id="sendOrStopLabel">送信</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </footer>
+    </main>
+
+    <!-- ================= Right: inspector ================= -->
+    <aside class="inspector" id="inspectorPane">
+      <div class="inspector-tabs">
+        <button class="inspector-tab" id="tabFiles" type="button" data-active="false">
+          <span>FILES</span>
+          <span class="tab-badge" id="fileCountBadge" data-count="0">0</span>
+        </button>
+        <button class="inspector-tab" id="tabGoal" type="button" data-active="false">
+          <span>GOAL</span>
+        </button>
+        <button class="inspector-tab" id="tabModel" type="button" data-active="false">
+          <span>MODEL</span>
+        </button>
+        <button class="inspector-tab" id="tabScratchpad" type="button" data-active="true">
+          <span>MEMORY</span>
+        </button>
+      </div>
+
+      <div class="inspector-panel hidden" id="panelGoal">
+        <div class="goal-panel">
+          <div class="goal-head">
+            <span class="goal-label">GOAL</span>
+            <select class="input goal-status" id="goalStatusSelect" aria-label="ゴールステータス">
+              <option value="idle">idle</option>
+              <option value="working">working</option>
+              <option value="done">done</option>
+              <option value="paused">paused</option>
+            </select>
+          </div>
+          <textarea class="input goal-input" id="goalTextInput" rows="3"
+            placeholder="現在のゴールを入力…"></textarea>
+          <div class="goal-field">
+            <label class="goal-label" for="goalContractInput">Verification Contract</label>
+            <input class="input" id="goalContractInput" placeholder="例: npm run typecheck && npm test が全パス">
+          </div>
+          <div class="goal-field autocontinue-row">
+            <label class="checkbox-inline">
+              <input type="checkbox" id="goalAutoContinue">
+              <span>Auto-Continue</span>
+            </label>
+            <input class="input num autocontinue-max" id="goalMaxAuto" type="number" min="1" max="10" title="最大連続自動継続回数">
+          </div>
+          <div class="goal-tasks">
+            <div class="goal-label">Tasks <span class="goal-task-count" id="goalTaskCount"></span></div>
+            <div class="task-list" id="taskList"></div>
+            <div class="task-add-row">
+              <input class="input" id="taskAddInput" placeholder="新しいタスクを追加…">
+              <button class="mini-btn" id="taskAddBtn" type="button">追加</button>
+            </div>
+          </div>
+          <div class="goal-progress" id="goalProgress">
+            <div class="gp-row"><span class="gp-label">DOING</span><span class="gp-value" id="gpDoing">—</span></div>
+            <div class="gp-row"><span class="gp-label">DONE</span><span class="gp-value" id="gpDone">—</span></div>
+            <div class="gp-row"><span class="gp-label">BLOCKERS</span><span class="gp-value" id="gpBlockers">—</span></div>
+            <div class="gp-row"><span class="gp-label">TURN</span><span class="gp-value num" id="goalTurnText">00 / 60</span></div>
+          </div>
+          <button class="btn btn-primary goal-save" id="goalSaveBtn" type="button" disabled>Save Goal</button>
+        </div>
+      </div>
+
+      <div class="inspector-panel" id="panelScratchpad">
+        <div class="memory-editor">
+          <div class="scratch-head">
+            <span class="scratch-title">Project Memory</span>
+            <span class="scratch-time" id="memoryMeta">—</span>
+          </div>
+          <textarea class="memory-textarea" id="memoryEditor" rows="10"
+            placeholder="プロジェクト横断の永続メモリ（ビルド/テストコマンド・設計ルール・過去のハマりどころ…）"></textarea>
+          <div class="memory-actions">
+            <button class="mini-btn" id="memorySaveBtn" type="button">Save</button>
+            <button class="mini-btn" id="memoryReloadBtn" type="button">Reload</button>
+          </div>
+        </div>
+        <div class="scratch-card">
+          <div class="scratch-head">
+            <span class="scratch-title">Logbook</span>
+            <span class="scratch-time" id="scratchpadTime">未記録</span>
+          </div>
+          <div class="scratch-body md" id="scratchpadContent">
+            <div class="scratch-empty">
+              エージェントが <code>update_scratchpad</code> で記録した作業メモ・計画・進捗がここに表示されます。
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="inspector-panel hidden" id="panelFiles">
+        <div class="changes-toolbar">
+          <span class="changes-title">Pending Changes</span>
+          <div class="changes-actions">
+            <button class="mini-btn accept" id="acceptAllBtn" type="button">Accept All</button>
+            <button class="mini-btn reject" id="rejectAllBtn" type="button">Reject All</button>
+          </div>
+        </div>
+        <div class="files-empty" id="filesEmpty">保留中の変更はありません。</div>
+        <div class="files-list" id="filesList"></div>
+      </div>
+
+      <div class="inspector-panel hidden" id="panelModel">
+        <div class="model-panel">
+          <section class="model-section">
+            <div class="model-section-title">1 · Provider</div>
+            <div class="provider-pills" id="providerPills"></div>
+          </section>
+
+          <section class="model-section model-connect" id="providerConnectCard">
+            <div class="model-section-title">2 · Connect</div>
+            <div class="model-connect-head">
+              <span class="model-connect-name" id="providerConnectName">Provider</span>
+              <span class="model-connect-status" id="providerConnectStatus" data-connected="false">未接続</span>
+            </div>
+            <div class="model-connect-endpoint">
+              <span class="model-connect-label">Endpoint</span>
+              <span class="model-connect-url" id="providerConnectEndpoint">—</span>
+            </div>
+            <div class="model-connect-fields" id="providerCloudFields">
+              <input class="input" id="providerApiKeyInput" type="password" placeholder="API キーを入力…" autocomplete="off">
+            </div>
+            <div class="model-connect-fields hidden" id="providerCustomFields">
+              <div class="preset-chips" id="localPresetChips"></div>
+              <input class="input" id="localEndpointInput" placeholder="http://127.0.0.1:11434/v1" autocomplete="off" aria-label="Endpoint URL">
+              <input class="input" id="localApiKeyInput" type="password" placeholder="API キー（任意）" autocomplete="off" aria-label="API キー（任意）">
+              <select class="select" id="localCompatSelect" aria-label="互換プロバイダー"></select>
+            </div>
+            <button class="btn btn-secondary model-connect-btn" id="providerConnectBtn" type="button">接続 &amp; モデル取得</button>
+            <div class="model-fetch-hint" id="providerFetchHint"></div>
+          </section>
+
+          <section class="model-section">
+            <div class="model-section-title">3 · Model</div>
+            <div class="model-search-row">
+              <input class="model-search" id="modelSearch" type="search" placeholder="モデルを検索…" autocomplete="off">
+              <button class="mini-btn" id="refreshModelsBtn" type="button" title="モデル一覧を再取得">更新</button>
+            </div>
+            <div class="model-list-meta"><span id="modelCount">0 presets</span></div>
+            <div class="model-list" id="modelList"></div>
+            <input class="input model-custom" id="modelCustomInput" placeholder="カスタムモデルIDを直接入力…">
+          </section>
+
+          <section class="model-section">
+            <div class="model-section-title">4 · Reasoning Effort</div>
+            <div class="effort-segments" id="effortSegments"></div>
+            <div class="model-hint" id="effortHint"></div>
+          </section>
+
+          <button class="btn btn-primary model-apply" id="modelApplyBtn" type="button" disabled>Apply</button>
+
+          <section class="model-section">
+            <div class="model-section-title">Current</div>
+            <div class="model-summary" id="modelSummary"></div>
+          </section>
+
+          <div class="model-footer">
+            <button class="mini-btn" id="reloadThemeBtn" type="button">Reload Theme CSS</button>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- ================= Settings Modal ================= -->
+  <div class="modal-overlay hidden" id="settingsModal" role="dialog" aria-modal="true">
+    <div class="modal">
+      <div class="modal-head">
+        <span class="modal-title">設定</span>
+        <button class="icon-btn" id="closeSettingsBtn" type="button" aria-label="閉じる">
+          <i data-lucide="x" width="16" height="16"></i>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="error-box hidden" id="settingsError"></div>
+        <div class="field-grid">
+          <div class="field span-2">
+            <label class="field-label" for="endpoint">Endpoint URL</label>
+            <input class="input" id="endpoint" placeholder="https://api.openai.com/v1">
+          </div>
+          <div class="field">
+            <label class="field-label" for="key">API Key</label>
+            <input class="input" id="key" type="password" placeholder="（保存済み。空欄で変更なし）">
+          </div>
+          <div class="field">
+            <label class="field-label" for="provider">Provider</label>
+            <select class="select" id="provider"></select>
+          </div>
+          <div class="field">
+            <label class="field-label" for="compatProvider">Compat Provider（Local / Custom 用）</label>
+            <select class="select" id="compatProvider"></select>
+          </div>
+          <div class="field">
+            <label class="field-label" for="model">Model</label>
+            <input class="input" id="model" list="modelOptions" placeholder="gpt-4.1-mini">
+            <datalist id="modelOptions"></datalist>
+          </div>
+          <div class="field">
+            <label class="field-label" for="reasoningEffort">Reasoning Effort</label>
+            <select class="select" id="reasoningEffort"></select>
+          </div>
+          <div class="field">
+            <label class="field-label" for="maxSteps">Max Turns (1–100)</label>
+            <input class="input" id="maxSteps" type="number" min="1" max="100">
+          </div>
+          <div class="field">
+            <label class="field-label" for="maxTokens">Max Tokens</label>
+            <input class="input" id="maxTokens" type="number" min="128" max="200000">
+          </div>
+          <div class="field">
+            <label class="field-label" for="toolProtocol">Tool Protocol</label>
+            <select class="select" id="toolProtocol">
+              <option value="openai">openai（ネイティブ関数呼び出し）</option>
+              <option value="text">text（&lt;tool_use&gt; タグ方式）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label class="field-label" for="compactionThreshold">Compaction Threshold (tok)</label>
+            <input class="input" id="compactionThreshold" type="number" min="4000" max="400000" step="1000">
+          </div>
+          <div class="field">
+            <label class="field-label" for="applyMode">Apply Mode（本番反映）</label>
+            <select class="select" id="applyMode">
+              <option value="approval">approval（承認して反映）</option>
+              <option value="auto">auto（ターン終了で自動反映）</option>
+            </select>
+          </div>
+          <div class="field span-2">
+            <div class="checkbox-row">
+              <div>
+                <div class="cr-title">Auto-Compaction</div>
+                <div class="cr-desc">閾値を超えたら古い履歴を自動要約して長時間タスクを継続します</div>
+              </div>
+              <input id="autoCompaction" type="checkbox">
+            </div>
+          </div>
+          <div class="field span-2">
+            <label class="field-label" for="sys">System Prompt（プロンプトキャッシュ用に固定）</label>
+            <textarea class="textarea" id="sys" rows="4"></textarea>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-secondary" id="cancelSettingsBtn" type="button">キャンセル</button>
+        <button class="btn btn-primary" id="saveSettingsBtn" type="button">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= Workspace Modal ================= -->
+  <div class="modal-overlay hidden" id="workspaceModal" role="dialog" aria-modal="true">
+    <div class="modal sm">
+      <div class="modal-head">
+        <span class="modal-title" id="wsModalTitle">Workspace</span>
+        <button class="icon-btn" id="wsModalCloseBtn" type="button" aria-label="閉じる">
+          <i data-lucide="x" width="16" height="16"></i>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="error-box hidden" id="wsModalError"></div>
+        <p id="wsModalDesc"></p>
+        <input class="input" id="wsModalInput">
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-secondary" id="wsModalCancelBtn" type="button">キャンセル</button>
+        <button class="btn btn-primary" id="wsModalSubmitBtn" type="button">適用</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toastStack"></div>
+
+  <script defer type="module" src="/state.js"></script>
+  <script defer type="module" src="/format.js"></script>
+  <script defer type="module" src="/sanitize.js"></script>
+  <script defer src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,74 @@
+# doppo
+
+ローカルで動くマルチプロバイダー対応の AI コーディングエージェントハーネスです。  
+Vercel AI SDK Core + Hono 製で、ブラウザ UI から複数のクラウド／ローカル LLM に接続し、シャドウワークスペース上で安全にコード調査・編集・検証を進められます。
+
+> **セキュリティ注意**: シェル実行（PowerShell / sh）とファイル読み書きツールを備えるため、信頼できるモデル・エンドポイントに接続して利用してください。
+
+## 主な機能
+
+- **マルチプロバイダー & クイックモデル選択**
+  - OpenAI / Command Code / Anthropic / Google Gemini / DeepSeek / OpenRouter / xAI / Groq / Mistral / Together AI に API キー入力だけで接続可能（プロバイダー別にキーを安全保持）。
+  - **ローカルモデル対応**（Ollama / LM Studio / vLLM / Custom）ではエンドポイント・任意 API キー・互換プロバイダーを指定可能。
+  - 接続プロバイダーの `/models` を自動取得し、右パネルまたはチャット入力欄下部のクイックセレクタから検索・スクロール選択。
+  - プロバイダー／モデルごとの対応 **Reasoning Effort**（例: `medium` の無いプロバイダーなど）に自動適合。
+- **Model-Adaptive Harness（全モデル自動最適化）**
+  - Claude / OpenAI / Gemini / DeepSeek / Local のモデルファミリーを自動判定し、静的プロンプト最適化（Prefix Cache 維持）・推論モデル向け `max_tokens` 自動下限・`edit_file`/`apply_patch` 失敗時の近傍スニペット自動提示・DeepSeek ツール間 `reasoning_content` 保持・Gemini 向け JSON Schema サニタイズ・Claude プロンプトキャッシュを自動適用。
+- **常設 TODO バー & 独立 Verification Auditor**
+  - エージェントが作成したタスク進捗をチャット入力欄直上の折りたたみ TODO バーにリアルタイム表示。
+  - `Verification Contract` が設定されている場合、編集権限を持たない独立 Auditor セッションで完了条件を実測検証（fail-closed）。
+- **ツール群 & Playwright MCP**
+  - `repo_overview` / `read_file` / `read_files` / `find_files` / `grep_search` / `edit_file` / `apply_patch` / `write_file` / `bash` / `read_url`（DNS 固定 SSRF 防御付き）/ `spawn_subagent`（読み取り専用並列調査・effort 自動キャップ）。
+  - Playwright MCP（`@playwright/mcp`）に対応し、入力欄下部の **`Playwright`** トグルから 1 クリックで ON/OFF（ブラウザ不要時は OFF でトークン節約）。
+- **シャドウワークスペース（APPROVAL / AUTO APPLY）**
+  - 選択したローカルフォルダを `~/workspace/doppo-workspace/` の staging へ複製（`node_modules` はジャンクション/シンボリックリンク共有）し、本番ファイルを直接破壊せずに差分レビュー（Accept / Reject）または自動反映が可能。
+
+## クイックスタート
+
+```bash
+npm install -g doppo-harness
+doppo
+```
+
+ブラウザで `http://127.0.0.1:8787` が開きます。右パネルの **MODEL** タブ（または設定画面）からプロバイダーを選んで API キーを入力して接続するだけで始められます。
+
+### リポジトリから動かす場合
+
+```bash
+npm install
+npm run build
+npm link   # `doppo` コマンドを登録（または `npm run dev`）
+```
+
+### CLI オプション
+
+```text
+doppo [options]
+  -p, --port <number>   待ち受けポート（既定 8787 / $PORT）
+  -h, --host <host>     ホスト（既定 127.0.0.1）
+  -c, --config <path>   設定ファイル（既定 ~/.doppo/harness-config.json）
+      --no-open         ブラウザを自動で開かない
+```
+
+## セキュリティ & キーの扱い
+
+- API キーは `~/.doppo/harness-config.json`（所有者のみ読み取り可 `0o600`）にローカル保存され、ブラウザ API レスポンスやログには一切露出しません。テレメトリ送信はありません。
+- `/api/*` はループバック Host/Origin/Sec-Fetch-Site 検証に加え、プロセスごとに発行される `X-Doppo-Token` ヘッダーで保護されています。
+- 保存先は環境変数 `DOPPO_HOME` / `DOPPO_CONFIG` / `DOPPO_LOGS_DIR` で変更できます。
+
+## スキル
+
+`skills/<name>/SKILL.md` を配置すると、名前と発火条件の索引のみがシステムプロンプトへ静的に載り、本文は `read_skill` でオンデマンド読み込みされます（Prefix Cache を維持）。
+
+## 開発
+
+```bash
+npm run dev        # tsx watch 開発サーバ
+npm run typecheck  # TypeScript 型チェック
+npm run build      # dist/ および dist/ui/ のビルド
+npm test           # Vitest テストスイート
+```
+
+## License
+
+MIT

@@ -1,0 +1,296 @@
+import { spawn } from "node:child_process";
+import { z } from "zod";
+import type { HarnessTool } from "./registry.js";
+
+/** Hard default guards so a noisy command cannot explode the context window. */
+export const BASH_DEFAULT_TIMEOUT_MS = 30_000;
+export const BASH_MAX_OUTPUT_CHARS = 16_000;
+/** Per-stream buffer ceiling; well above the cap so head AND tail survive. */
+const BASH_BUFFER_CAP = BASH_MAX_OUTPUT_CHARS * 4;
+
+/**
+ * Appends `text` to `current` while keeping memory bounded. Once the buffer
+ * exceeds the cap it is collapsed to its first half plus its last half, so the
+ * head and the (still-growing) tail both survive and a later `capOutput` can
+ * show `head … tail` even for a runaway stream.
+ */
+function appendBounded(
+  current: string,
+  text: string,
+): { text: string; trimmed: boolean } {
+  const next = current + text;
+  if (next.length <= BASH_BUFFER_CAP) return { text: next, trimmed: false };
+  const half = Math.floor(BASH_BUFFER_CAP / 2);
+  return { text: next.slice(0, half) + next.slice(next.length - half), trimmed: true };
+}
+
+const BashInputSchema = z.object({
+  command: z.string().min(1),
+  timeout_ms: z.number().int().min(1_000).max(600_000).optional(),
+});
+
+type BashInput = z.infer<typeof BashInputSchema>;
+
+/** Counts Unicode code points without allocating an intermediate array. */
+export function countCodePoints(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    count += 1;
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) i += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * Caps a combined stdout/stderr payload, keeping the head and tail (where errors
+ * and summaries live) and eliding the middle.
+ *
+ * Works on Unicode code points (not UTF-16 units) so the reported omitted count
+ * matches the number of characters actually dropped and surrogate pairs are
+ * never split across a boundary. `totalChars` lets a caller report the true size
+ * of the stream when `text` is itself a bounded buffer that already dropped data:
+ * the marker then counts everything not shown, not just the buffer overflow.
+ */
+export function capOutput(
+  text: string,
+  maxChars = BASH_MAX_OUTPUT_CHARS,
+  totalChars?: number,
+): { text: string; truncated: boolean } {
+  const chars = Array.from(text);
+  const total = Math.max(chars.length, totalChars ?? chars.length);
+  const headLen = Math.min(chars.length, Math.floor(maxChars * 0.6));
+  const tailLen = Math.min(
+    Math.max(0, chars.length - headLen),
+    Math.max(0, maxChars - headLen),
+  );
+
+  if (chars.length <= maxChars && total <= maxChars) {
+    return { text, truncated: false };
+  }
+
+  const omitted = total - headLen - tailLen;
+  const head = chars.slice(0, headLen).join("");
+  const tail = tailLen > 0 ? chars.slice(chars.length - tailLen).join("") : "";
+  return {
+    text: `${head}\n…(${Math.max(0, omitted)} 文字省略)…\n${tail}`,
+    truncated: true,
+  };
+}
+
+function combineOutput(
+  stdout: string,
+  stderr: string,
+  exitCode: number | null,
+): { ok: boolean; output: string } {
+  let text = stdout.trimEnd();
+  const err = stderr.trimEnd();
+  if (err) {
+    text += `\n--- stderr ---\n${err}`;
+  }
+  const ok = exitCode === 0;
+  if (!ok) {
+    text += `\n(exit code: ${exitCode ?? "unknown"})`;
+  }
+  if (!text.trim()) {
+    text = "(no output)";
+  }
+  return { ok, output: text };
+}
+
+/**
+ * Copies the parent env for a child command while stripping secrets: agent
+ * config (`DOPPO_*`) and provider API keys must never be visible to commands.
+ */
+export function buildChildEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...source };
+  for (const key of Object.keys(env)) {
+    if (
+      key.startsWith("DOPPO_") ||
+      key === "OPENAI_API_KEY" ||
+      key === "ANTHROPIC_API_KEY" ||
+      key.endsWith("_API_KEY")
+    ) {
+      delete env[key];
+    }
+  }
+  return env;
+}
+
+function killProcessTree(pid: number | undefined): void {
+  if (!pid) return;
+  if (process.platform === "win32") {
+    spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+  } else {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // already exited
+      }
+    }
+  }
+}
+
+export function createBashTool(): HarnessTool<BashInput> {
+  return {
+    name: "bash",
+    description:
+      "PowerShellコマンドを1つ実行する。既定タイムアウト30秒、出力は16000文字で自動的に切り詰め。ファイル検索は repo_overview / find_files / grep_search を優先。",
+    inputSchema: BashInputSchema,
+    execute(args, ctx) {
+      return new Promise((resolve) => {
+        // Already-stopped runs must never launch a process at all.
+        if (ctx.abortSignal.aborted) {
+          resolve({ ok: false, output: "ERROR: bash: aborted by stop signal" });
+          return;
+        }
+        const timeoutMs = args.timeout_ms ?? BASH_DEFAULT_TIMEOUT_MS;
+
+        // Once the cap is exceeded we keep reading but stop buffering, so a
+        // runaway command cannot grow memory or the returned string.
+        let stdout = "";
+        let stderr = "";
+        let stdoutTruncated = false;
+        let stderrTruncated = false;
+        // True stream sizes (code points), counted even after the buffer starts
+        // collapsing, so the omission marker reports the real amount dropped.
+        let stdoutTotal = 0;
+        let stderrTotal = 0;
+        let finished = false;
+        let settledReason: { ok: boolean; output: string } | null = null;
+        let timer: NodeJS.Timeout | undefined;
+        let forceTimer: NodeJS.Timeout | undefined;
+
+        // POSIX: run under `sh -c` in its own process group (detached) so the
+        // whole tree can be killed with `process.kill(-pid)`. Windows keeps
+        // PowerShell and kills via `taskkill /T`.
+        //
+        // Windows PowerShell encodes piped output with the console OEM code page
+        // by default, which turns non-ASCII (e.g. Japanese) output into mojibake
+        // once Node decodes it as UTF-8. Force UTF-8 on both streams first; the
+        // try/catch keeps a host without a usable console from failing outright.
+        const isWindows = process.platform === "win32";
+        const command = isWindows
+          ? `try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }; $OutputEncoding = [System.Text.Encoding]::UTF8; ${args.command}`
+          : args.command;
+        const child = spawn(
+          isWindows ? "powershell" : "sh",
+          isWindows
+            ? [
+                "-NoProfile",
+                "-NoLogo",
+                "-NonInteractive",
+                "-Command",
+                command,
+              ]
+            : ["-c", command],
+          {
+            cwd: ctx.rootDir,
+            windowsHide: true,
+            detached: !isWindows,
+            env: buildChildEnv(),
+          },
+        );
+
+        const finish = (result: { ok: boolean; output: string }) => {
+          if (finished) return;
+          finished = true;
+          if (timer) clearTimeout(timer);
+          if (forceTimer) clearTimeout(forceTimer);
+          ctx.abortSignal.removeEventListener("abort", onAbort);
+          resolve(result);
+        };
+
+        // Kill the tree, then let `close` resolve so the process (and its cwd
+        // handle) is fully released before the caller proceeds. A short force
+        // timer guards against a taskkill that never closes.
+        const terminate = (result: { ok: boolean; output: string }) => {
+          // Guard against abort/timeout racing a second signal: without this a
+          // double call leaks a second forceTimer and kills the tree twice.
+          if (settledReason || finished) return;
+          settledReason = result;
+          if (timer) {
+            clearTimeout(timer);
+            timer = undefined;
+          }
+          killProcessTree(child.pid);
+          forceTimer = setTimeout(() => finish(result), 2_000);
+        };
+
+        const onAbort = () => {
+          terminate({ ok: false, output: "ERROR: bash: aborted by stop signal" });
+        };
+
+        if (ctx.abortSignal.aborted) {
+          onAbort();
+          return;
+        }
+        ctx.abortSignal.addEventListener("abort", onAbort, { once: true });
+
+        timer = setTimeout(() => {
+          terminate({
+            ok: false,
+            output: `ERROR: bash: ${Math.round(timeoutMs / 1000)}秒でタイムアウトしました`,
+          });
+        }, timeoutMs);
+
+        child.stdout.on("data", (chunk: Buffer) => {
+          const text = chunk.toString("utf8");
+          stdoutTotal += countCodePoints(text);
+          const buffered = appendBounded(stdout, text);
+          stdout = buffered.text;
+          if (buffered.trimmed) stdoutTruncated = true;
+        });
+        child.stderr.on("data", (chunk: Buffer) => {
+          const text = chunk.toString("utf8");
+          stderrTotal += countCodePoints(text);
+          const buffered = appendBounded(stderr, text);
+          stderr = buffered.text;
+          if (buffered.trimmed) stderrTruncated = true;
+        });
+        child.on("error", (err) => {
+          finish({ ok: false, output: `ERROR: bash: ${err.message}` });
+        });
+        child.on("close", (code) => {
+          if (settledReason) {
+            finish(settledReason);
+            return;
+          }
+          const combined = combineOutput(stdout, stderr, code);
+          const streamTruncated = stdoutTruncated || stderrTruncated;
+          let capped: { text: string; truncated: boolean };
+          if (streamTruncated) {
+            // The buffer dropped data, so report the true stream size. Any
+            // formatting the combiner added (headers, exit line) is included too.
+            const bufferCp = countCodePoints(combined.output);
+            const payloadCp =
+              countCodePoints(stdout.trimEnd()) +
+              countCodePoints(stderr.trimEnd());
+            const formattingCp = Math.max(0, bufferCp - payloadCp);
+            capped = capOutput(
+              combined.output,
+              BASH_MAX_OUTPUT_CHARS,
+              stdoutTotal + stderrTotal + formattingCp,
+            );
+          } else {
+            capped = capOutput(combined.output);
+          }
+          finish({
+            ok: combined.ok,
+            output:
+              capped.truncated || streamTruncated ? capped.text : combined.output,
+          });
+        });
+      });
+    },
+  };
+}

@@ -1,0 +1,256 @@
+import { getModelPreset } from "../config/model-catalog.js";
+import type { Settings } from "../config/settings.js";
+
+export type ModelFamily =
+  | "claude"
+  | "openai"
+  | "gemini"
+  | "deepseek"
+  | "local"
+  | "generic";
+
+export interface ModelProfile {
+  family: ModelFamily;
+  preferredEditTool: "edit_file" | "apply_patch";
+  minReasoningMaxTokens: number;
+  maxToolOutputChars: number;
+  /** Static, model-specific directive. Compiled once per run to keep the prefix cache stable. */
+  promptDirective: string;
+  parseErrorHint: string;
+}
+
+type FamilySettings = Pick<Settings, "provider" | "model" | "compat_provider">;
+type ReasoningSettings = Pick<
+  Settings,
+  "provider" | "model" | "reasoning_effort" | "compat_provider"
+>;
+type MaxTokensSettings = Pick<
+  Settings,
+  "provider" | "model" | "reasoning_effort" | "compat_provider" | "max_tokens"
+>;
+
+const OPENAI_MODEL_MARKERS = ["gpt-", "o1", "o3", "o4", "codex"] as const;
+const LOCAL_MODEL_MARKERS = [
+  "qwen",
+  "llama",
+  "mistral",
+  "devstral",
+  "codestral",
+  "phi",
+  "gemma",
+] as const;
+
+const REASONING_MODEL_MARKERS = [
+  "o1",
+  "o3",
+  "o4",
+  "gpt-5",
+  "reasoner",
+  "-r1",
+  "deepseek-v4",
+  "claude-opus",
+  "claude-sonnet-4",
+  "gemini-2.5",
+  "gemini-3",
+  "qwen3",
+] as const;
+
+function familyFromProvider(settings: FamilySettings): ModelFamily {
+  const provider = (settings.provider ?? "").toLowerCase();
+  // A `custom` endpoint borrows the capability profile of its compat provider.
+  const effective =
+    provider === "custom"
+      ? (settings.compat_provider ?? "").toLowerCase()
+      : provider;
+
+  switch (effective) {
+    case "anthropic-compatible":
+      return "claude";
+    case "deepseek":
+      return "deepseek";
+    case "gemini":
+      return "gemini";
+    case "openai-compatible":
+      return "openai";
+    case "custom":
+      return "local";
+    default:
+      return "generic";
+  }
+}
+
+/**
+ * Resolves the model family from the model id first (so OpenRouter / Command
+ * Code vendor-prefixed ids like `anthropic/claude-...` resolve correctly), then
+ * falls back to the provider / compat-provider.
+ */
+export function detectModelFamily(settings: FamilySettings): ModelFamily {
+  const model = (settings.model ?? "").toLowerCase();
+
+  if (model) {
+    if (model.includes("claude")) return "claude";
+    if (model.includes("deepseek")) return "deepseek";
+    if (model.includes("gemini")) return "gemini";
+    if (OPENAI_MODEL_MARKERS.some((marker) => model.includes(marker))) {
+      return "openai";
+    }
+    if (LOCAL_MODEL_MARKERS.some((marker) => model.includes(marker))) {
+      return "local";
+    }
+  }
+
+  return familyFromProvider(settings);
+}
+
+const PROFILES: Record<ModelFamily, ModelProfile> = {
+  claude: {
+    family: "claude",
+    preferredEditTool: "edit_file",
+    minReasoningMaxTokens: 16_384,
+    maxToolOutputChars: 16_000,
+    promptDirective: [
+      "<model_adaptation>",
+      "- 編集は edit_file を優先し、編集前に必ず read_file で対象を確認する。",
+      "- 独立した読み取りは1ターンで read_file を並列実行する。",
+      "- 最終報告は実行した検証とファイルパス・行番号の根拠に基づき簡潔に述べる。",
+      "</model_adaptation>",
+    ].join("\n"),
+    parseErrorHint:
+      "ツール呼び出しは正しい JSON として出力し、文字列内のダブルクォートは必ずエスケープしてください。",
+  },
+  openai: {
+    family: "openai",
+    preferredEditTool: "apply_patch",
+    minReasoningMaxTokens: 16_384,
+    maxToolOutputChars: 16_000,
+    promptDirective:
+      "[model_adaptation] 編集は apply_patch を優先。冗長な中間説明を避け、変更後は速やかに検証コマンドへ進む。独立した read_file は並列実行する。",
+    parseErrorHint:
+      "ツール引数は厳密な JSON で出力し、文字列内のダブルクォートをエスケープしてください。",
+  },
+  gemini: {
+    family: "gemini",
+    preferredEditTool: "edit_file",
+    minReasoningMaxTokens: 16_384,
+    maxToolOutputChars: 16_000,
+    promptDirective:
+      "[model_adaptation] 編集は edit_file を優先。ツール出力に現れた事実のみを根拠とし、スキーマに厳密に従う。推測で補完しない。",
+    parseErrorHint:
+      "スキーマに一致する有効な JSON のみを出力し、文字列内のダブルクォートをエスケープしてください。",
+  },
+  deepseek: {
+    family: "deepseek",
+    preferredEditTool: "edit_file",
+    minReasoningMaxTokens: 16_384,
+    maxToolOutputChars: 16_000,
+    promptDirective:
+      "[model_adaptation] 独立した read_file は並列実行し、編集は edit_file を優先。同一ファイルを繰り返し読み直さず、最小ターンで編集と検証へ進む。",
+    parseErrorHint:
+      "JSON のダブルクォートをエスケープし、ファイル読み取りには read_file を使用して再試行してください。",
+  },
+  local: {
+    family: "local",
+    preferredEditTool: "edit_file",
+    minReasoningMaxTokens: 8_192,
+    maxToolOutputChars: 8_000,
+    promptDirective:
+      "[model_adaptation] 1ステップ1目的を守り、編集は edit_file を優先。出力は簡潔に保つ。",
+    parseErrorHint:
+      "簡潔で有効な JSON を出力し、文字列内のダブルクォートをエスケープしてください。",
+  },
+  generic: {
+    family: "generic",
+    preferredEditTool: "edit_file",
+    minReasoningMaxTokens: 12_288,
+    maxToolOutputChars: 16_000,
+    promptDirective:
+      "[model_adaptation] 必要最小限の手順で進め、編集は edit_file を優先する。",
+    parseErrorHint:
+      "有効な JSON でツールを呼び出し、文字列内のダブルクォートをエスケープしてください。",
+  },
+};
+
+const MAX_EFFECTIVE_OUTPUT_TOKENS = 200_000;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Rewrites a JSON Schema into the subset Gemini's function-calling API accepts.
+ * Deep-clones the input, then removes `$schema`, drops boolean
+ * `additionalProperties`, normalizes nullable array types into
+ * `{ type, nullable: true }`, and expands single-branch `anyOf` / `oneOf`.
+ */
+export function sanitizeJsonSchemaForGemini(schema: unknown): unknown {
+  if (Array.isArray(schema)) {
+    return schema.map((item) => sanitizeJsonSchemaForGemini(item));
+  }
+  if (!isPlainObject(schema)) {
+    return schema;
+  }
+
+  let out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(schema)) {
+    if (key === "$schema") continue;
+    if (key === "additionalProperties" && typeof value === "boolean") continue;
+    out[key] = sanitizeJsonSchemaForGemini(value);
+  }
+
+  if (Array.isArray(out.type)) {
+    const nonNull = out.type.filter((t) => t !== "null");
+    const hadNull = nonNull.length !== out.type.length;
+    if (nonNull.length === 1) {
+      out.type = nonNull[0];
+      if (hadNull) out.nullable = true;
+    } else if (nonNull.length === 0 && out.type.length === 1) {
+      out.type = out.type[0];
+    }
+  }
+
+  for (const key of ["anyOf", "oneOf"] as const) {
+    const branches = out[key];
+    if (Array.isArray(branches) && branches.length === 1) {
+      const single = branches[0];
+      if (isPlainObject(single)) {
+        delete out[key];
+        // Parent keys (description, default, ...) win over the single branch.
+        out = { ...single, ...out };
+      }
+    }
+  }
+
+  return out;
+}
+
+
+export function getModelProfile(settings: FamilySettings): ModelProfile {
+  return PROFILES[detectModelFamily(settings)];
+}
+
+/**
+ * Whether the model benefits from a reasoning-sized output budget. True when the
+ * user selected a non-`none` effort, the catalog marks the model as reasoning,
+ * or the model id matches a known reasoning family.
+ */
+export function isReasoningCapableModel(settings: ReasoningSettings): boolean {
+  if (settings.reasoning_effort !== "none") return true;
+  if (getModelPreset(settings.provider, settings.model)?.supportsReasoning) {
+    return true;
+  }
+  const model = (settings.model ?? "").toLowerCase();
+  return REASONING_MODEL_MARKERS.some((marker) => model.includes(marker));
+}
+
+/**
+ * Raises `max_tokens` to the profile's reasoning floor for reasoning models,
+ * capped at 200k. Non-reasoning models keep the user's value untouched.
+ */
+export function resolveEffectiveMaxTokens(settings: MaxTokensSettings): number {
+  if (!isReasoningCapableModel(settings)) return settings.max_tokens;
+  const profile = getModelProfile(settings);
+  return Math.min(
+    MAX_EFFECTIVE_OUTPUT_TOKENS,
+    Math.max(settings.max_tokens, profile.minReasoningMaxTokens),
+  );
+}

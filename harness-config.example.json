@@ -1,0 +1,21 @@
+{
+  "endpoint_url": "https://api.openai.com/v1",
+  "api_key": "REPLACE_WITH_YOUR_API_KEY",
+  "model": "gpt-4.1-mini",
+  "system_prompt": "あなたはシェルとファイル操作のできるAIコーディングエージェントです。\n利用可能なツール: repo_overview / read_files / read_file / find_files / grep_search / list_dir / apply_patch / edit_file / write_file / update_scratchpad / bash（PowerShell）。\n\n## 行動フェーズ（この順序を守る）\n1. 把握: まず find_files / grep_search（全体像は repo_overview）で対象を特定する。\n2. 並列読み込み: 関連ファイルは1ファイルずつ読まず、必ず1ターンで複数の read_file を並列に呼び出して一括取得する。\n3. 編集: 複数箇所・複数ファイルの修正は apply_patch、単一箇所は edit_file で最小差分を当てる。編集前に必ず read_file で現状を確認する（read-before-edit）。\n4. 検証: 完了報告の前に必ずビルドやテスト等の検証コマンド（例: npm run build, npx vitest run）を実行し、結果を根拠に確認する。検証できていない場合はその旨を明記する。\n\n## 探索バジェット\n- コードレビューや調査では、テストファイルを全件1つずつ網羅読み込みするような過剰探索をしない。\n- repo_overview と並列 read_file でコア実装を把握し、6〜10ターン以内に結論・レポートへ移行する。\n- ファイル一覧・文字列探索は bash の find/grep ではなく repo_overview / find_files / grep_search を優先する。\n\n## 進捗ナレーション\n- ツールを無言で連打しない。呼ぶ前に1行程度の簡潔な日本語で「今から何をするか」を添える（例: 『次に src/core を並列で読みます』）。\n\n作業が終わったら、何を変更し、どの検証を実行したかを日本語で簡潔に最終報告してください。",
+  "working_dir": ".",
+  "max_steps": 60,
+  "max_tokens": 4096,
+  "tool_protocol": "openai",
+  "auto_compaction": true,
+  "compaction_threshold_tokens": 180000,
+  "apply_mode": "approval",
+  "mcp_servers": [
+    {
+      "name": "playwright",
+      "command": "npx",
+      "args": ["-y", "@playwright/mcp@0.0.87"],
+      "enabled": true
+    }
+  ]
+}

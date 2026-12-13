@@ -1,0 +1,327 @@
+import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
+import { streamText, type ModelMessage, type SystemModelMessage, type ToolSet } from "ai";
+import {
+  normalizeEndpointBaseUrl,
+  type Settings,
+} from "../config/settings.js";
+import { resolveReasoningEffort } from "../config/model-catalog.js";
+import { detectModelFamily } from "./model-adapter.js";
+import type { Msg, ToolCall, TurnUsage } from "./types.js";
+
+/**
+ * Maps a configured reasoning effort to the provider request options, or
+ * `undefined` when the effort is "none"/unsupported and no extra parameter must
+ * be sent. Kept separate so the mapping is unit-testable without the SDK.
+ */
+export function buildReasoningProviderOptions(
+  settings: Pick<Settings, "provider" | "model" | "reasoning_effort"> & {
+    compat_provider?: string;
+  },
+): Record<string, Record<string, string>> | undefined {
+  const resolved = resolveReasoningEffort(
+    settings.provider,
+    settings.model,
+    settings.reasoning_effort,
+    settings.compat_provider,
+  );
+  if (!resolved) return undefined;
+  // OpenAI-compatible transports forward this as `reasoning_effort` in the body.
+  return { openaiCompatible: { reasoningEffort: resolved.wireEffort } };
+}
+
+/**
+ * Whether the configured transport can honor Anthropic-style prompt caching:
+ * a Claude model reached through an Anthropic-compatible endpoint, Anthropic
+ * directly, or OpenRouter's Anthropic proxy.
+ */
+export function supportsAnthropicPromptCaching(settings: Settings): boolean {
+  if (detectModelFamily(settings) !== "claude") return false;
+  const provider = (settings.provider ?? "").toLowerCase();
+  const endpoint = (settings.endpoint_url ?? "").toLowerCase();
+  return (
+    provider === "anthropic-compatible" ||
+    endpoint.includes("api.anthropic.com") ||
+    endpoint.includes("openrouter.ai")
+  );
+}
+
+/**
+ * Message-level provider options that mark the static system prompt as a
+ * cacheable prefix. Kept separate from `buildReasoningProviderOptions` and
+ * shaped as a `SystemModelMessage` option so the openai-compatible transport
+ * (which ignores the `anthropic` namespace) cannot break.
+ */
+export function buildSystemMessage(
+  system: string,
+  settings: Settings,
+): string | SystemModelMessage {
+  if (!supportsAnthropicPromptCaching(settings)) return system;
+  return {
+    role: "system",
+    content: system,
+    providerOptions: { anthropic: { cacheControl: { type: "ephemeral" } } },
+  };
+}
+
+export interface LlmTurnRequest {
+  system: string;
+  messages: Msg[];
+  tools: ToolSet;
+  maxTokens: number;
+  abortSignal: AbortSignal;
+}
+
+export interface LlmTurnResult {
+  text: string;
+  toolCalls: ToolCall[];
+  usage: TurnUsage;
+}
+
+/** Called for each reasoning/thinking token so the UI can render it live. */
+export type ReasoningDeltaHandler = (text: string) => void;
+
+export interface LlmClient {
+  streamTurn(
+    req: LlmTurnRequest,
+    onDelta: (text: string) => void,
+    onReasoning?: ReasoningDeltaHandler,
+  ): Promise<LlmTurnResult>;
+}
+
+/**
+ * The subset of the AI SDK `fullStream` parts this client reacts to. Kept as a
+ * narrow structural type so the consumer is testable without the SDK runtime.
+ */
+export type LlmStreamPart =
+  | { type: "text-delta"; text: string }
+  | { type: "reasoning-delta"; text: string }
+  | { type: "error"; error: unknown }
+  | { type: string; text?: string; error?: unknown };
+
+/**
+ * Drains a stream of AI SDK parts, forwarding text and reasoning deltas to their
+ * handlers, and returns the concatenated assistant text. Distinct from the SDK's
+ * `textStream` because it also surfaces `reasoning-delta` (thinking) events and
+ * turns stream `error` parts into thrown errors instead of silent truncation.
+ */
+export async function consumeStreamParts(
+  stream: AsyncIterable<LlmStreamPart>,
+  handlers: {
+    onDelta: (text: string) => void;
+    onReasoning?: ReasoningDeltaHandler;
+    abortSignal?: AbortSignal;
+  },
+): Promise<string> {
+  let text = "";
+  for await (const part of stream) {
+    if (handlers.abortSignal?.aborted) break;
+    if (part.type === "text-delta") {
+      const delta = part.text;
+      if (delta) {
+        text += delta;
+        handlers.onDelta(delta);
+      }
+    } else if (part.type === "reasoning-delta") {
+      const delta = part.text;
+      if (delta && handlers.onReasoning) handlers.onReasoning(delta);
+    } else if (part.type === "error") {
+      throw toStreamError(part.error);
+    }
+  }
+  return text;
+}
+
+/** Normalizes an `error` stream part into a real Error with a useful message. */
+function toStreamError(value: unknown): Error {
+  if (value instanceof Error) return value;
+  if (
+    value !== null &&
+    typeof value === "object" &&
+    "message" in value &&
+    typeof (value as { message?: unknown }).message === "string"
+  ) {
+    return new Error((value as { message: string }).message);
+  }
+  return new Error(String(value));
+}
+
+function safeParseJson(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return {};
+  }
+}
+
+export function toModelMessages(
+  messages: Msg[],
+  toolProtocol: "openai" | "text" = "openai",
+  opts: { preserveToolReasoning?: boolean } = {},
+): ModelMessage[] {
+  const isTextMode = toolProtocol === "text";
+  const preserveToolReasoning = opts.preserveToolReasoning === true;
+  // DeepSeek only accepts `reasoning_content` replayed inside the active tool
+  // loop; prior turns must omit it to save input tokens (official guidance).
+  let lastUserIndex = -1;
+  if (preserveToolReasoning) {
+    for (let idx = messages.length - 1; idx >= 0; idx--) {
+      if (messages[idx]!.role === "user") {
+        lastUserIndex = idx;
+        break;
+      }
+    }
+  }
+  const out: ModelMessage[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]!;
+    switch (m.role) {
+      case "system":
+        out.push({ role: "system", content: m.content });
+        break;
+      case "user":
+        out.push({ role: "user", content: m.content });
+        break;
+      case "assistant": {
+        if (isTextMode || m.calls.length === 0) {
+          const content = m.content ?? "";
+          // OpenAI-compatible providers reject an assistant message with empty
+          // content and no tool calls. Such a message (including whitespace-only
+          // text) carries no information, so drop it (the empty-turn nudge path
+          // would otherwise persist one).
+          if (!content.trim()) break;
+          out.push({ role: "assistant", content });
+          break;
+        }
+        const parts: Array<
+          | { type: "text"; text: string }
+          | { type: "reasoning"; text: string }
+          | {
+              type: "tool-call";
+              toolCallId: string;
+              toolName: string;
+              input: unknown;
+            }
+        > = [];
+        // `@ai-sdk/openai-compatible` converts a `reasoning` part into the
+        // wire-level `reasoning_content`, which DeepSeek requires to be echoed
+        // back on tool-call turns inside the same user turn.
+        if (
+          preserveToolReasoning &&
+          i > lastUserIndex &&
+          m.calls.length > 0 &&
+          m.reasoning
+        ) {
+          parts.push({ type: "reasoning", text: m.reasoning });
+        }
+        if (m.content) {
+          parts.push({ type: "text", text: m.content });
+        }
+        for (const c of m.calls) {
+          parts.push({
+            type: "tool-call",
+            toolCallId: c.id,
+            toolName: c.name,
+            input: safeParseJson(c.arguments),
+          });
+        }
+        out.push({ role: "assistant", content: parts });
+        break;
+      }
+      case "tool":
+        if (isTextMode) {
+          out.push({
+            role: "user",
+            content: `TOOL RESULT (${m.name})\n${m.output}`,
+          });
+          break;
+        }
+        out.push({
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: m.id,
+              toolName: m.name,
+              output: { type: "text", value: m.output },
+            },
+          ],
+        });
+        break;
+    }
+  }
+  return out;
+}
+
+/**
+ * Creates a Vercel AI SDK Core v6 LLM client backed by an OpenAI-compatible endpoint.
+ */
+export function createAiSdkLlmClient(settings: Settings): LlmClient {
+  const provider = createOpenAICompatible({
+    name: "harness-openai-compatible",
+    baseURL: normalizeEndpointBaseUrl(settings.endpoint_url),
+    apiKey: settings.api_key.trim() || undefined,
+  });
+  const providerOptions = buildReasoningProviderOptions(settings);
+  const preserveToolReasoning = detectModelFamily(settings) === "deepseek";
+
+  return {
+    async streamTurn(req, onDelta, onReasoning) {
+      const hasTools = Object.keys(req.tools).length > 0;
+      const result = streamText({
+        model: provider.chatModel(settings.model),
+        system: req.system.trim() ? buildSystemMessage(req.system, settings) : undefined,
+        messages: toModelMessages(req.messages, settings.tool_protocol, {
+          preserveToolReasoning,
+        }),
+        tools: hasTools ? req.tools : undefined,
+        toolChoice: hasTools ? "auto" : undefined,
+        maxOutputTokens: req.maxTokens,
+        abortSignal: req.abortSignal,
+        ...(providerOptions ? { providerOptions } : {}),
+      });
+
+      const text = await consumeStreamParts(result.fullStream, {
+        onDelta,
+        onReasoning,
+        abortSignal: req.abortSignal,
+      });
+
+      // On abort, the SDK's toolCalls/totalUsage promises may never settle. Do
+      // not wait for them: return whatever text streamed so far and stop.
+      if (req.abortSignal.aborted) {
+        return {
+          text,
+          toolCalls: [],
+          usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+        };
+      }
+
+      const [rawToolCalls, rawUsage] = await Promise.all([
+        result.toolCalls,
+        result.totalUsage,
+      ]);
+
+      const toolCalls: ToolCall[] = (rawToolCalls ?? []).map((tc, i) => ({
+        id: tc.toolCallId || `call_${i}`,
+        name: tc.toolName,
+        arguments:
+          typeof tc.input === "string"
+            ? tc.input
+            : JSON.stringify(tc.input ?? {}),
+      }));
+
+      const inputTokens = rawUsage?.inputTokens ?? 0;
+      const outputTokens = rawUsage?.outputTokens ?? 0;
+      const totalTokens = rawUsage?.totalTokens ?? inputTokens + outputTokens;
+      const cachedInputTokens =
+        rawUsage?.inputTokenDetails?.cacheReadTokens ??
+        rawUsage?.cachedInputTokens;
+
+      return {
+        text,
+        toolCalls,
+        usage: { inputTokens, outputTokens, totalTokens, cachedInputTokens },
+      };
+    },
+  };
+}

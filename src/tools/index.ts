@@ -1,0 +1,110 @@
+import { ToolRegistry } from "./registry.js";
+import { createBashTool } from "./bash.js";
+import { createReadFileTool } from "./read-file.js";
+import { createReadFilesTool } from "./read-files.js";
+import { createRepoOverviewTool } from "./repo-overview.js";
+import { createWriteFileTool } from "./write-file.js";
+import { createEditFileTool } from "./edit-file.js";
+import { createApplyPatchTool } from "./apply-patch.js";
+import { createListDirTool } from "./list-dir.js";
+import { createFindFilesTool } from "./find-files.js";
+import { createGrepSearchTool } from "./grep-search.js";
+import { createScratchpadTool } from "./scratchpad.js";
+import { createReadMemoryTool, createWriteMemoryTool } from "./memory.js";
+import { createUpdateGoalStateTool } from "./goal-state.js";
+import { createReadSkillTool } from "./read-skill.js";
+import { createSpawnSubagentTool } from "./spawn-subagent.js";
+import { createReadUrlTool } from "./read-url.js";
+import type { SkillEntry } from "../core/skill-index.js";
+
+export { ToolRegistry } from "./registry.js";
+export type {
+  HarnessTool,
+  ToolContext,
+  ToolExecutionResult,
+} from "./registry.js";
+
+export interface DefaultRegistryOptions {
+  /**
+   * Discovered skills exposed through the `read_skill` tool. When empty (the
+   * default), `read_skill` is not registered and the tool set is unchanged.
+   */
+  skills?: readonly SkillEntry[];
+}
+
+export function createDefaultRegistry(
+  options: DefaultRegistryOptions = {},
+): ToolRegistry {
+  const registry = new ToolRegistry();
+  registry.register(createBashTool());
+  registry.register(createRepoOverviewTool());
+  registry.register(createReadFilesTool());
+  registry.register(createReadFileTool());
+  registry.register(createReadUrlTool());
+  registry.register(createWriteFileTool());
+  registry.register(createEditFileTool());
+  registry.register(createApplyPatchTool());
+  registry.register(createListDirTool());
+  registry.register(createFindFilesTool());
+  registry.register(createGrepSearchTool());
+  registry.register(createScratchpadTool());
+  registry.register(createReadMemoryTool());
+  registry.register(createWriteMemoryTool());
+  registry.register(createUpdateGoalStateTool());
+  registry.register(createSpawnSubagentTool());
+  if (options.skills && options.skills.length > 0) {
+    registry.register(createReadSkillTool(options.skills));
+  }
+  return registry;
+}
+
+/**
+ * Read-only registry handed to investigation subagents. Deliberately excludes
+ * `spawn_subagent` (no recursion), every write/edit/patch tool, `bash`, and
+ * `update_scratchpad` so the child cannot mutate the workspace or run commands.
+ */
+export function createReadOnlyRegistry(): ToolRegistry {
+  const registry = new ToolRegistry();
+  registry.register(createReadFileTool());
+  registry.register(createFindFilesTool());
+  registry.register(createGrepSearchTool());
+  registry.register(createListDirTool());
+  registry.register(createReadUrlTool());
+  return registry;
+}
+
+/**
+ * Registry for the independent verification auditor. Grants read-only code
+ * inspection plus `bash` (to actually execute test/build verification commands)
+ * while deliberately excluding every file-mutating tool and subagent recursion.
+ */
+export function createAuditorRegistry(): ToolRegistry {
+  const registry = new ToolRegistry();
+  registry.register(createBashTool());
+  registry.register(createRepoOverviewTool());
+  registry.register(createReadFilesTool());
+  registry.register(createReadFileTool());
+  registry.register(createFindFilesTool());
+  registry.register(createGrepSearchTool());
+  registry.register(createListDirTool());
+  return registry;
+}
+
+/**
+ * Read-only registry for the `/btw` side Q&A loop. Adds the bulk readers and
+ * the persistent-memory reader so an interrupt question can actually consult
+ * the workspace (and registered /add-dir dirs) without touching the main
+ * thread's history: every tool result lands in an ephemeral session only.
+ */
+export function createSideQaRegistry(): ToolRegistry {
+  const registry = new ToolRegistry();
+  registry.register(createReadFileTool());
+  registry.register(createReadFilesTool());
+  registry.register(createFindFilesTool());
+  registry.register(createGrepSearchTool());
+  registry.register(createListDirTool());
+  registry.register(createRepoOverviewTool());
+  registry.register(createReadMemoryTool());
+  registry.register(createReadUrlTool());
+  return registry;
+}

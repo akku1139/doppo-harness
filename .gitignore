@@ -1,0 +1,18 @@
+node_modules/
+dist/
+target/
+logs/
+data/
+.harness-backups/
+*.log
+*.tgz
+
+# Local runtime config & secrets; commit harness-config.example.json instead.
+harness-config.json
+.env
+.env.*
+
+# Local tooling and third-party external skill collections
+.commandcode/
+skills/
+docs/superpowers/

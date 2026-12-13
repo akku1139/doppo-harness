@@ -1,0 +1,167 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { serve } from "@hono/node-server";
+import type { ServerType } from "@hono/node-server";
+import { ensureRuntimeDirs, resolveRuntimePaths } from "../config/paths.js";
+import { getDefaultWorkspaceRoot } from "../core/workspace-manager.js";
+import { createHarnessApp, type HarnessState } from "./app.js";
+import type { ConsoleReporter } from "../observability/console-logger.js";
+
+export interface StartServerOptions {
+  /** Package install dir (bundled `dist/ui` + `skills`). Defaults to resolution. */
+  rootDir?: string;
+  port?: number;
+  hostname?: string;
+  reporter?: ConsoleReporter;
+  /** Per-user config file. Defaults to `~/.doppo/harness-config.json`. */
+  configPath?: string;
+  /** Per-user logs dir. Defaults to `~/.doppo/logs`. */
+  logsDir?: string;
+  /** Per-user threads store. Defaults to `~/.doppo/data/threads.json`. */
+  threadsStorePath?: string;
+  defaultWorkspaceRoot?: string;
+}
+
+export interface StartedServer {
+  url: string;
+  port: number;
+  hostname: string;
+  close: () => Promise<void>;
+}
+
+/**
+ * Locates the package root (the directory containing `package.json`) by walking
+ * up from the compiled module. Used for bundled assets (`dist/ui`, `skills`), so
+ * resolution does not depend on the launch cwd.
+ */
+export function resolvePackageRoot(
+  moduleDir = path.dirname(fileURLToPath(import.meta.url)),
+): string {
+  let dir = moduleDir;
+  for (let i = 0; i < 6; i++) {
+    if (fs.existsSync(path.join(dir, "package.json"))) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return moduleDir;
+}
+
+/**
+ * Locates the built UI assets. Resolution is anchored to the compiled module
+ * (`dist/server`) rather than the process cwd, so `doppo` started from any
+ * directory still finds its bundled `dist/ui`. Falls back to the source tree for
+ * `tsx`/dev runs, and finally to `<rootDir>/src/ui`.
+ */
+export function resolveUiDir(
+  rootDir: string,
+  moduleDir = path.dirname(fileURLToPath(import.meta.url)),
+): string {
+  const candidates = [
+    path.join(moduleDir, "ui"), // dist/server/ui (unusual)
+    path.join(moduleDir, "..", "ui"), // dist/ui  ← build output beside the bundle
+    path.join(moduleDir, "..", "..", "src", "ui"), // package src/ui
+    path.join(rootDir, "src", "ui"),
+    path.join(rootDir, "ui"),
+  ].map((p) => path.resolve(p));
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(path.join(candidate, "index.html"))) return candidate;
+  }
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return candidates[1]!;
+}
+
+/** Brackets IPv6 literals so the result is a valid URL host. */
+export function formatServerUrl(hostname: string, port: number): string {
+  const host =
+    hostname.includes(":") && !hostname.startsWith("[")
+      ? `[${hostname}]`
+      : hostname;
+  return `http://${host}:${port}`;
+}
+
+/**
+ * Boots the Hono harness server on localhost, wiring the console reporter for
+ * real-time terminal visibility (requests, turns, tools, compaction).
+ */
+export function startServer(options: StartServerOptions): Promise<StartedServer> {
+  const packageRoot = path.resolve(options.rootDir ?? resolvePackageRoot());
+
+  // Config / logs / data are per-user (~/.doppo), never the package install dir.
+  const runtime = resolveRuntimePaths({
+    packageRoot,
+    configPath: options.configPath,
+  });
+  const configPath = options.configPath
+    ? path.resolve(options.configPath)
+    : runtime.configPath;
+  const logsDir = options.logsDir ? path.resolve(options.logsDir) : runtime.logsDir;
+  const threadsStorePath = options.threadsStorePath
+    ? path.resolve(options.threadsStorePath)
+    : runtime.threadsStorePath;
+  ensureRuntimeDirs({
+    ...runtime,
+    configPath,
+    logsDir,
+    dataDir: path.dirname(threadsStorePath),
+  });
+
+  const uiDir = resolveUiDir(packageRoot);
+  const skillsDir = path.join(packageRoot, "skills");
+  const defaultWorkspaceRoot =
+    options.defaultWorkspaceRoot ?? getDefaultWorkspaceRoot();
+  // An empty/blank hostname would produce a broken URL and bind all interfaces;
+  // fall back to the loopback default instead.
+  const hostname = (options.hostname ?? "").trim() || "127.0.0.1";
+  const port = options.port ?? 8787;
+  const reporter = options.reporter;
+
+  const { app, state } = createHarnessApp({
+    rootDir: packageRoot,
+    configPath,
+    logsDir,
+    uiDir,
+    threadsStorePath,
+    dataDir: runtime.dataDir,
+    skillsDir,
+    defaultWorkspaceRoot,
+    consoleReporter: reporter,
+  });
+
+  // Log the shadow workspace wiring so `doppo` startup shows Staging / Source
+  // and the current applyMode in the terminal.
+  reporter?.workspace?.({
+    applyMode: state.settings.apply_mode,
+    stagingPath: state.workspace.getStagingPath(),
+    sourcePath: state.workspace.getSourcePath(),
+  });
+
+  return new Promise<StartedServer>((resolve, reject) => {
+    let server: ServerType;
+    try {
+      server = serve({ fetch: app.fetch, port, hostname }, (info) => {
+        resolve({
+          url: formatServerUrl(hostname, info.port),
+          port: info.port,
+          hostname,
+          close: () =>
+            new Promise<void>((done) => {
+              state.mcp.closeAll();
+              server.close(() => done());
+            }),
+        });
+      });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    server.on?.("error", reject);
+  });
+}
+
+/** Returns the live harness state for a started server (used by tests/CLI). */
+export type { HarnessState };
