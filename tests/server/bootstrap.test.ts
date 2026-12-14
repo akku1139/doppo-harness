@@ -152,4 +152,40 @@ describe("startServer", () => {
       await started.close();
     }
   }, 20_000);
+
+  it("creates a per-user skills dir under DOPPO_HOME by default", async () => {
+    const home = path.join(tmpDir, "home");
+    const started = await startServer({
+      rootDir: path.join(tmpDir, "pkg"),
+      port: 0,
+      configPath: path.join(home, "harness-config.json"),
+      logsDir: path.join(home, "logs"),
+      threadsStorePath: path.join(home, "data", "threads.json"),
+      defaultWorkspaceRoot: path.join(tmpDir, "workspace"),
+    });
+    try {
+      expect(fs.existsSync(path.join(home, "skills"))).toBe(true);
+    } finally {
+      await started.close();
+    }
+  }, 20_000);
+
+  it("honors an explicit skillsDir and creates it", async () => {
+    const home = path.join(tmpDir, "home");
+    const skills = path.join(tmpDir, "custom-skills");
+    const started = await startServer({
+      rootDir: path.join(tmpDir, "pkg"),
+      port: 0,
+      configPath: path.join(home, "harness-config.json"),
+      logsDir: path.join(home, "logs"),
+      threadsStorePath: path.join(home, "data", "threads.json"),
+      skillsDir: skills,
+      defaultWorkspaceRoot: path.join(tmpDir, "workspace"),
+    });
+    try {
+      expect(fs.existsSync(skills)).toBe(true);
+    } finally {
+      await started.close();
+    }
+  }, 20_000);
 });

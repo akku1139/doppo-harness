@@ -52,7 +52,20 @@ describe("per-user runtime paths", () => {
     expect(paths.configPath).toBe(path.join(home, "harness-config.json"));
     expect(paths.logsDir).toBe(path.join(home, "logs"));
     expect(paths.dataDir).toBe(path.join(home, "data"));
+    expect(paths.skillsDir).toBe(path.join(home, "skills"));
     expect(paths.threadsStorePath).toBe(path.join(home, "data", "threads.json"));
+  });
+
+  it("puts skills under the per-user home and honors DOPPO_HOME", () => {
+    const homeDir = path.join(tmpDir, "home");
+    expect(resolveRuntimePaths({ env: {}, homeDir }).skillsDir).toBe(
+      path.join(homeDir, ".doppo", "skills"),
+    );
+
+    const override = path.join(tmpDir, "custom-home");
+    expect(
+      resolveRuntimePaths({ env: { DOPPO_HOME: override }, homeDir }).skillsDir,
+    ).toBe(path.join(path.resolve(override), "skills"));
   });
 
   it("prefers an explicit --config path, then DOPPO_CONFIG", () => {
@@ -111,5 +124,6 @@ describe("per-user runtime paths", () => {
     expect(fs.existsSync(path.dirname(paths.configPath))).toBe(true);
     expect(fs.existsSync(paths.logsDir)).toBe(true);
     expect(fs.existsSync(paths.dataDir)).toBe(true);
+    expect(fs.existsSync(paths.skillsDir)).toBe(true);
   });
 });

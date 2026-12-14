@@ -58,7 +58,7 @@ doppo [options]
 
 ## スキル
 
-`skills/<name>/SKILL.md` を配置すると、名前と発火条件の索引のみがシステムプロンプトへ静的に載り、本文は `read_skill` でオンデマンド読み込みされます（Prefix Cache を維持）。
+`~/.doppo/skills/<name>/SKILL.md`（`$DOPPO_HOME` を設定している場合は `$DOPPO_HOME/skills/<name>/SKILL.md`、初回起動時に自動作成）を配置すると、名前と発火条件の索引のみがシステムプロンプトへ静的に載り、本文は `read_skill` でオンデマンド読み込みされます（Prefix Cache を維持）。
 
 ## 開発
 

@@ -12,6 +12,8 @@ export interface RuntimePaths {
   configPath: string;
   logsDir: string;
   dataDir: string;
+  /** `~/.doppo/skills` (or `$DOPPO_HOME/skills`) — per-user skills root. */
+  skillsDir: string;
   threadsStorePath: string;
 }
 
@@ -80,12 +82,14 @@ export function resolveRuntimePaths(
     ? resolveUserPath(logsOverride, homeDir)
     : path.join(home, "logs");
   const dataDir = path.join(home, "data");
+  const skillsDir = path.join(home, "skills");
 
   return {
     home,
     configPath,
     logsDir,
     dataDir,
+    skillsDir,
     threadsStorePath: path.join(dataDir, "threads.json"),
   };
 }
@@ -95,4 +99,5 @@ export function ensureRuntimeDirs(paths: RuntimePaths): void {
   fs.mkdirSync(path.dirname(paths.configPath), { recursive: true });
   fs.mkdirSync(paths.logsDir, { recursive: true });
   fs.mkdirSync(paths.dataDir, { recursive: true });
+  fs.mkdirSync(paths.skillsDir, { recursive: true });
 }

@@ -20,6 +20,8 @@ export interface StartServerOptions {
   logsDir?: string;
   /** Per-user threads store. Defaults to `~/.doppo/data/threads.json`. */
   threadsStorePath?: string;
+  /** Per-user skills dir. Defaults to `~/.doppo/skills`. */
+  skillsDir?: string;
   defaultWorkspaceRoot?: string;
 }
 
@@ -103,15 +105,18 @@ export function startServer(options: StartServerOptions): Promise<StartedServer>
   const threadsStorePath = options.threadsStorePath
     ? path.resolve(options.threadsStorePath)
     : runtime.threadsStorePath;
+  const skillsDir = options.skillsDir
+    ? path.resolve(options.skillsDir)
+    : runtime.skillsDir;
   ensureRuntimeDirs({
     ...runtime,
     configPath,
     logsDir,
     dataDir: path.dirname(threadsStorePath),
+    skillsDir,
   });
 
   const uiDir = resolveUiDir(packageRoot);
-  const skillsDir = path.join(packageRoot, "skills");
   const defaultWorkspaceRoot =
     options.defaultWorkspaceRoot ?? getDefaultWorkspaceRoot();
   // An empty/blank hostname would produce a broken URL and bind all interfaces;
