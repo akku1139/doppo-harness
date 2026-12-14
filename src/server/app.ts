@@ -7,6 +7,7 @@ import {
   applySettingsPatch,
   loadSettings,
   normalizeEndpointBaseUrl,
+  resolveEffectiveApiKey,
   saveSettings,
   type Settings,
 } from "../config/settings.js";
@@ -319,7 +320,15 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
   const contextManager = options.contextManager ?? new ContextManager();
   const memoryStore =
     options.memoryStore ?? new ProjectMemoryStore(path.join(dataDir, "memory"));
-  const makeLlmClient = options.createLlmClient ?? createAiSdkLlmClient;
+  const rawMakeLlmClient = options.createLlmClient ?? createAiSdkLlmClient;
+  const makeLlmClient = (settings: Settings): LlmClient => {
+    const effectiveKey = resolveEffectiveApiKey(settings);
+    return rawMakeLlmClient(
+      effectiveKey && effectiveKey !== settings.api_key
+        ? { ...settings, api_key: effectiveKey }
+        : settings,
+    );
+  };
   const autoTitleEnabled =
     options.enableAutoTitle ?? options.createLlmClient === undefined;
   const auditorEnabled =
@@ -650,7 +659,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       bash_env_allowlist: s.bash_env_allowlist,
       mcp_servers: s.mcp_servers,
       version: appVersion,
-      has_key: s.api_key.trim().length > 0,
+      has_key: resolveEffectiveApiKey(s).length > 0,
       // Never expose raw keys: only which providers have one stored.
       connected_providers: catalogSnapshot(s).connectedProviders,
     });

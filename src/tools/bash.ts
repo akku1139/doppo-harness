@@ -135,11 +135,19 @@ function killProcessTree(pid: number | undefined): void {
   }
 }
 
-export function createBashTool(): HarnessTool<BashInput> {
+export function bashDescriptionForPlatform(
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const shellLabel = platform === "win32" ? "PowerShell" : "シェル (sh)";
+  return `${shellLabel}コマンドを1つ実行する。既定タイムアウト30秒、出力は16000文字で自動的に切り詰め。ファイル検索は repo_overview / find_files / grep_search を優先。`;
+}
+
+export function createBashTool(
+  platform: NodeJS.Platform = process.platform,
+): HarnessTool<BashInput> {
   return {
     name: "bash",
-    description:
-      "PowerShellコマンドを1つ実行する。既定タイムアウト30秒、出力は16000文字で自動的に切り詰め。ファイル検索は repo_overview / find_files / grep_search を優先。",
+    description: bashDescriptionForPlatform(platform),
     inputSchema: BashInputSchema,
     async execute(args, ctx) {
       // Already-stopped runs must never request approval or launch a process.

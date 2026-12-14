@@ -115,6 +115,50 @@ export type Settings = z.infer<typeof SettingsSchema>;
 
 export const DEFAULT_SETTINGS: Settings = SettingsSchema.parse({});
 
+/**
+ * Returns candidate environment variable names for a provider's API key,
+ * ordered from most specific to most general. Values read from these env vars
+ * are used in memory only and never persisted to `harness-config.json`.
+ */
+export function envApiKeyCandidates(providerId: string): string[] {
+  const normalized = providerId
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  const names: string[] = [];
+  if (normalized) {
+    names.push(`DOPPO_API_KEY_${normalized}`);
+    if (normalized.endsWith("_COMPATIBLE")) {
+      names.push(`DOPPO_API_KEY_${normalized.slice(0, -"_COMPATIBLE".length)}`);
+    }
+  }
+  names.push("DOPPO_API_KEY");
+  return names;
+}
+
+/**
+ * Resolves the effective API key for a provider: prefers the stored key in
+ * settings, and falls back to `DOPPO_API_KEY_<PROVIDER>` (or `DOPPO_API_KEY`)
+ * when no key is stored on disk.
+ */
+export function resolveEffectiveApiKey(
+  settings: Pick<Settings, "provider" | "api_key" | "provider_keys">,
+  providerId: string = settings.provider,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const stored =
+    providerId === settings.provider
+      ? settings.api_key.trim() || (settings.provider_keys[providerId]?.trim() ?? "")
+      : (settings.provider_keys[providerId]?.trim() ?? "");
+  if (stored.length > 0) return stored;
+  for (const name of envApiKeyCandidates(providerId)) {
+    const val = env[name]?.trim();
+    if (val) return val;
+  }
+  return "";
+}
+
 function cloneDefaultSettings(): Settings {
   return {
     ...DEFAULT_SETTINGS,

@@ -165,6 +165,9 @@ describe("cli arg parsing", () => {
     expect(() => parseCliArgs(["--port="])).toThrow(/invalid port/);
     expect(() => parseCliArgs(["--nope"])).toThrow(/unknown option/);
     expect(() => parseCliArgs(["--no-open=yes"])).toThrow(/does not take a value/);
+    // Bare `-h` prints help while `-h <host>` keeps host compatibility.
+    expect(parseCliArgs(["-h"])).toEqual({ help: true });
+    expect(parseCliArgs(["-h", "0.0.0.0"])).toEqual({ hostname: "0.0.0.0" });
   });
 
   it("parsePort falls back for empty values and validates the range", () => {

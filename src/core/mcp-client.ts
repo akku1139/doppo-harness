@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { z } from "zod";
@@ -53,13 +54,62 @@ export function buildMcpChildEnv(
   return buildSafeChildEnv(sourceEnv, { overlay: extraEnv });
 }
 
-const WINDOWS_SHELL_METACHARS = /[&|<>^%\r\n`]/;
+// Reject double-quotes too when falling back to cmd.exe (`shell: true`),
+// because cmd.exe does not treat `\"` as an escape sequence.
+const WINDOWS_SHELL_METACHARS = /[&|<>^%\r\n`"]/;
 const MAX_TOOL_NAME_LEN = 64;
 
-function needsWindowsShell(command: string): boolean {
-  if (process.platform !== "win32") return false;
+function needsWindowsShell(
+  command: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (platform !== "win32") return false;
   const base = path.basename(command).toLowerCase();
   return /^(npx|npm|pnpm|yarn|bunx)(\.cmd|\.bat)?$/.test(base);
+}
+
+/**
+ * Resolves the spawn target for an MCP server command. On Windows, `npx` is
+ * invoked directly via `node <nodeDir>/node_modules/npm/bin/npx-cli.js` when
+ * available so `cmd.exe` (`shell: true`) is bypassed completely. Other `.cmd`
+ * shims (pnpm/yarn/bunx) must still use `shell: true` on Node 20+ due to
+ * CVE-2024-27980 (`EINVAL` on direct `.cmd` spawn), guarded by strict
+ * metacharacter + quote rejection.
+ */
+export function resolveMcpSpawnTarget(
+  command: string,
+  args: string[],
+  opts: {
+    platform?: NodeJS.Platform;
+    execPath?: string;
+    existsSync?: (p: string) => boolean;
+  } = {},
+): { command: string; args: string[]; shell: boolean } {
+  const platform = opts.platform ?? process.platform;
+  const execPath = opts.execPath ?? process.execPath;
+  const existsSync = opts.existsSync ?? fs.existsSync;
+
+  if (platform === "win32") {
+    const base = path.win32.basename(command).toLowerCase();
+    if (base === "npx" || base === "npx.cmd") {
+      const npxCli = path.win32.join(
+        path.win32.dirname(execPath),
+        "node_modules",
+        "npm",
+        "bin",
+        "npx-cli.js",
+      );
+      if (existsSync(npxCli)) {
+        return { command: execPath, args: [npxCli, ...args], shell: false };
+      }
+    }
+  }
+
+  return {
+    command,
+    args,
+    shell: needsWindowsShell(command, platform),
+  };
 }
 
 /**
@@ -302,14 +352,15 @@ export class McpStdioClient {
       throw new Error(`MCP client ${this.config.name} is already closed`);
     }
 
-    const useShell = needsWindowsShell(this.config.command);
+    const target = resolveMcpSpawnTarget(this.config.command, this.config.args);
+    const useShell = target.shell;
     if (useShell) {
-      if (WINDOWS_SHELL_METACHARS.test(this.config.command)) {
+      if (WINDOWS_SHELL_METACHARS.test(target.command)) {
         throw new Error(
           `MCP server ${this.config.name}: command contains disallowed shell metacharacters`,
         );
       }
-      for (const arg of this.config.args) {
+      for (const arg of target.args) {
         if (WINDOWS_SHELL_METACHARS.test(arg)) {
           throw new Error(
             `MCP server ${this.config.name}: argument contains disallowed shell metacharacters`,
@@ -319,10 +370,10 @@ export class McpStdioClient {
     }
 
     const spawnArgs = useShell
-      ? this.config.args.map((a) => (/\s/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a))
-      : this.config.args;
+      ? target.args.map((a) => (/\s/.test(a) ? `"${a}"` : a))
+      : target.args;
 
-    const child = spawn(this.config.command, spawnArgs, {
+    const child = spawn(target.command, spawnArgs, {
       stdio: ["pipe", "pipe", "pipe"],
       env: buildMcpChildEnv(this.config.env),
       windowsHide: true,

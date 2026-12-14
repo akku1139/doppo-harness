@@ -5,6 +5,7 @@ import path from "node:path";
 import { Session } from "../../src/core/session.js";
 import {
   BASH_MAX_OUTPUT_CHARS,
+  bashDescriptionForPlatform,
   buildChildEnv,
   capOutput,
   countCodePoints,
@@ -323,5 +324,12 @@ describe("bash output capping", () => {
       expect(res.ok).toBe(false);
       expect(res.output).toContain("タイムアウト");
     });
+  });
+
+  it("adapts the static bash tool description to the host OS", () => {
+    expect(bashDescriptionForPlatform("win32")).toContain("PowerShell");
+    expect(bashDescriptionForPlatform("linux")).toContain("sh");
+    expect(bashDescriptionForPlatform("linux")).not.toContain("PowerShell");
+    expect(bashDescriptionForPlatform("darwin")).toContain("sh");
   });
 });

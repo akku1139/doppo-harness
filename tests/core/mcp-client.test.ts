@@ -1,5 +1,11 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { McpManager, buildMcpChildEnv, buildMcpToolName, jsonSchemaToZod } from "../../src/core/mcp-client.js";
+import {
+  McpManager,
+  buildMcpChildEnv,
+  buildMcpToolName,
+  jsonSchemaToZod,
+  resolveMcpSpawnTarget,
+} from "../../src/core/mcp-client.js";
 import { ToolRegistry } from "../../src/tools/registry.js";
 import { Session } from "../../src/core/session.js";
 
@@ -184,5 +190,27 @@ describe("McpManager & McpStdioClient", () => {
     expect(env.NPM_TOKEN).toBeUndefined();
     expect(env.AWS_SECRET_ACCESS_KEY).toBeUndefined();
     expect(env.DOPPO_HOME).toBeUndefined();
+  });
+
+  it("spawns Windows npx directly via node + npx-cli.js without cmd.exe shell when present", () => {
+    const resolved = resolveMcpSpawnTarget("npx", ["-y", "@playwright/mcp@0.0.87"], {
+      platform: "win32",
+      execPath: "C:\\Program Files\\nodejs\\node.exe",
+      existsSync: (p) =>
+        p === "C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npx-cli.js",
+    });
+    expect(resolved.shell).toBe(false);
+    expect(resolved.command).toBe("C:\\Program Files\\nodejs\\node.exe");
+    expect(resolved.args[0]).toBe(
+      "C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npx-cli.js",
+    );
+    expect(resolved.args.slice(1)).toEqual(["-y", "@playwright/mcp@0.0.87"]);
+
+    const pnpm = resolveMcpSpawnTarget("pnpm", ["dlx", "foo"], {
+      platform: "win32",
+      execPath: "C:\\Program Files\\nodejs\\node.exe",
+      existsSync: () => false,
+    });
+    expect(pnpm.shell).toBe(true);
   });
 });

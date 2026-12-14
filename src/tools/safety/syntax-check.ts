@@ -1,24 +1,41 @@
+import { createRequire } from "node:module";
 import path from "node:path";
-import ts from "typescript";
+import type tsTypes from "typescript";
 
 export type SyntaxCheckResult =
   | { ok: true; skipped?: boolean }
   | { ok: false; error: string };
 
-const TS_JS_EXTENSIONS: Record<string, ts.ScriptKind> = {
-  ".ts": ts.ScriptKind.TS,
-  ".mts": ts.ScriptKind.TS,
-  ".cts": ts.ScriptKind.TS,
-  ".tsx": ts.ScriptKind.TSX,
-  ".js": ts.ScriptKind.JS,
-  ".mjs": ts.ScriptKind.JS,
-  ".cjs": ts.ScriptKind.JS,
-  ".jsx": ts.ScriptKind.JSX,
+type TsModule = typeof tsTypes;
+
+let cachedTs: TsModule | null | undefined;
+
+function loadTypeScript(): TsModule | null {
+  if (cachedTs !== undefined) return cachedTs;
+  try {
+    const req = createRequire(import.meta.url);
+    cachedTs = req("typescript") as TsModule;
+  } catch {
+    cachedTs = null;
+  }
+  return cachedTs;
+}
+
+const TS_JS_EXTENSION_KIND: Record<string, "TS" | "TSX" | "JS" | "JSX"> = {
+  ".ts": "TS",
+  ".mts": "TS",
+  ".cts": "TS",
+  ".tsx": "TSX",
+  ".js": "JS",
+  ".mjs": "JS",
+  ".cjs": "JS",
+  ".jsx": "JSX",
 };
 
 /**
  * Runs a fast syntax check based on file extension (.json, .ts/.tsx/.js/.jsx).
- * Unsupported extensions are skipped cleanly.
+ * Unsupported extensions — or TS/JS files when the optional `typescript`
+ * package is not installed in the runtime — are skipped cleanly.
  */
 export function checkSyntax(
   filePath: string,
@@ -36,8 +53,13 @@ export function checkSyntax(
     }
   }
 
-  const scriptKind = TS_JS_EXTENSIONS[ext];
-  if (scriptKind !== undefined) {
+  const kindKey = TS_JS_EXTENSION_KIND[ext];
+  if (kindKey !== undefined) {
+    const ts = loadTypeScript();
+    if (!ts) {
+      return { ok: true, skipped: true };
+    }
+    const scriptKind = ts.ScriptKind[kindKey];
     const sourceFile = ts.createSourceFile(
       filePath,
       content,
@@ -46,7 +68,9 @@ export function checkSyntax(
       scriptKind,
     );
     const diagnostics = (
-      sourceFile as ts.SourceFile & { parseDiagnostics?: ts.Diagnostic[] }
+      sourceFile as tsTypes.SourceFile & {
+        parseDiagnostics?: tsTypes.Diagnostic[];
+      }
     ).parseDiagnostics;
     if (diagnostics && diagnostics.length > 0) {
       const first = diagnostics[0]!;

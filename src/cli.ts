@@ -69,6 +69,12 @@ export function parseCliArgs(argv: string[]): Partial<CliOptions> & { help?: boo
         break;
       }
       case "-h":
+        if (argv[i + 1] === undefined || argv[i + 1]!.startsWith("-")) {
+          opts.help = true;
+        } else {
+          opts.hostname = next();
+        }
+        break;
       case "--host":
         opts.hostname = next();
         break;

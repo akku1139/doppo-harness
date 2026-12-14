@@ -7,6 +7,7 @@ import {
   loadSettings,
   saveSettings,
   applySettingsPatch,
+  resolveEffectiveApiKey,
 } from "../../src/config/settings.js";
 
 describe("settings", () => {
@@ -474,5 +475,38 @@ describe("settings", () => {
       name: "playwright",
       enabled: true,
     });
+  });
+
+  it("falls back to DOPPO_API_KEY_<PROVIDER> when stored key is empty and prefers stored key", () => {
+    const empty = { ...DEFAULT_SETTINGS, provider: "commandcode", api_key: "", provider_keys: {} };
+    expect(
+      resolveEffectiveApiKey(empty, "commandcode", {
+        DOPPO_API_KEY_COMMANDCODE: "cc-env-key",
+      } as NodeJS.ProcessEnv),
+    ).toBe("cc-env-key");
+
+    const openaiEmpty = {
+      ...DEFAULT_SETTINGS,
+      provider: "openai-compatible",
+      api_key: "",
+      provider_keys: {},
+    };
+    expect(
+      resolveEffectiveApiKey(openaiEmpty, "openai-compatible", {
+        DOPPO_API_KEY_OPENAI: "oa-short-env-key",
+      } as NodeJS.ProcessEnv),
+    ).toBe("oa-short-env-key");
+
+    const withStored = {
+      ...DEFAULT_SETTINGS,
+      provider: "commandcode",
+      api_key: "stored-key",
+      provider_keys: { commandcode: "stored-key" },
+    };
+    expect(
+      resolveEffectiveApiKey(withStored, "commandcode", {
+        DOPPO_API_KEY_COMMANDCODE: "cc-env-key",
+      } as NodeJS.ProcessEnv),
+    ).toBe("stored-key");
   });
 });
