@@ -1787,4 +1787,61 @@ describe("Hono Harness Server", () => {
     expect(body).toContain("timed-out-handled");
     expect(body).toContain('"type":"done"');
   });
+
+  it("enforces loopback Host check on GET / and sets strict CSP and security headers", async () => {
+    const uiDir = path.join(tmpDir, "ui");
+    fs.writeFileSync(
+      path.join(uiDir, "index.html"),
+      "<!doctype html><html><head></head><body>ok</body></html>",
+      "utf8",
+    );
+    fs.writeFileSync(path.join(uiDir, "theme-init.js"), "// theme init", "utf8");
+
+    const { app } = createHarnessApp({
+      rootDir: tmpDir,
+      configPath: path.join(tmpDir, "harness-config.json"),
+      logsDir: path.join(tmpDir, "logs"),
+      uiDir,
+      requireApiToken: true,
+      apiToken: "secret-root-token",
+    });
+
+    // Non-loopback Host on GET / must be blocked BEFORE embedding the API token.
+    const evilRoot = await app.request("/", {
+      headers: { Host: "evil.example:8787" },
+    });
+    expect(evilRoot.status).toBe(403);
+    expect(await evilRoot.text()).not.toContain("secret-root-token");
+
+    // Loopback Host receives HTML + strict security headers + Cache-Control: no-store.
+    const okRoot = await app.request("/", {
+      headers: { Host: "127.0.0.1:8787" },
+    });
+    expect(okRoot.status).toBe(200);
+    expect(okRoot.headers.get("x-frame-options")).toBe("DENY");
+    expect(okRoot.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(okRoot.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(okRoot.headers.get("cache-control")).toBe("no-store");
+    const csp = okRoot.headers.get("content-security-policy") ?? "";
+    expect(csp).toContain("frame-ancestors 'none'");
+    expect(csp).toContain("object-src 'none'");
+    const scriptDirective = csp
+      .split(";")
+      .map((s) => s.trim())
+      .find((s) => s.startsWith("script-src "));
+    expect(scriptDirective).toBeTruthy();
+    expect(scriptDirective).not.toContain("'unsafe-inline'");
+
+    // Extracted theme-init.js is served with JS content-type.
+    const themeInit = await app.request("/theme-init.js");
+    expect(themeInit.status).toBe(200);
+    expect(themeInit.headers.get("content-type")).toContain("javascript");
+
+    // Read-only theme CSS/assets work without X-Doppo-Token (needed by <link>/CSS url()),
+    // while /api/settings still requires X-Doppo-Token.
+    const cssRes = await app.request("/api/theme/custom.css");
+    expect(cssRes.status).toBe(200);
+    const settingsNoToken = await app.request("/api/settings");
+    expect(settingsNoToken.status).toBe(403);
+  });
 });

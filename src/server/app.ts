@@ -438,35 +438,61 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     }
   };
 
+  const CONTENT_SECURITY_POLICY = [
+    "default-src 'self'",
+    "script-src 'self' https://cdn.jsdelivr.net/npm/lucide@0.460.0/ https://cdn.jsdelivr.net/npm/marked@14.1.2/ https://cdn.jsdelivr.net/npm/dompurify@3.1.7/ https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.10.0/",
+    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/ https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com data:",
+    "img-src 'self' data: blob:",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join("; ");
+
+  const isLoopbackRequestHost = (hostHeader: string | undefined, rawUrl: string): boolean => {
+    if (hostHeader !== undefined) {
+      const host = extractHostname(hostHeader);
+      return Boolean(host && LOOPBACK_HOSTS.has(host));
+    }
+    try {
+      const urlHost = new URL(rawUrl).hostname
+        .replace(/^\[|\]$/g, "")
+        .toLowerCase();
+      return LOOPBACK_HOSTS.has(urlHost);
+    } catch {
+      return false;
+    }
+  };
+
+  // Global DNS-rebinding Host guard + browser security headers for ALL routes
+  // (including `GET /`, which embeds the per-process API token in HTML).
+  app.use("*", async (c, next) => {
+    if (!isLoopbackRequestHost(c.req.header("host"), c.req.url)) {
+      return c.json({ error: "Forbidden: non-loopback Host" }, 403);
+    }
+
+    await next();
+
+    c.res.headers.set("X-Frame-Options", "DENY");
+    c.res.headers.set("X-Content-Type-Options", "nosniff");
+    c.res.headers.set("Referrer-Policy", "no-referrer");
+    c.res.headers.set("Content-Security-Policy", CONTENT_SECURITY_POLICY);
+  });
+
   // DNS-rebinding and localhost CSRF guard for /api/*:
-  // - Reject non-loopback Host / Origin (and null Origin) on /api/*
+  // - Reject non-loopback Origin/Referer (and null Origin) and cross-site fetches
   // - Require Content-Type: application/json on state-changing requests so
   //   cross-origin simple requests cannot bypass CORS preflight.
+  // - Require X-Doppo-Token on /api/* except read-only theme CSS/assets loaded
+  //   directly by <link> and CSS url(...) where browsers cannot attach headers.
   app.use("/api/*", async (c, next) => {
     // Browsers label cross-site requests explicitly; reject them even when a
     // forged loopback Origin/Host would otherwise pass the checks below.
     const fetchSite = c.req.header("sec-fetch-site");
     if (fetchSite !== undefined && fetchSite.trim().toLowerCase() === "cross-site") {
       return c.json({ error: "Forbidden: cross-site request" }, 403);
-    }
-
-    const hostHeader = c.req.header("host");
-    if (hostHeader !== undefined) {
-      const host = extractHostname(hostHeader);
-      if (!host || !LOOPBACK_HOSTS.has(host)) {
-        return c.json({ error: "Forbidden: non-loopback Host" }, 403);
-      }
-    } else {
-      try {
-        const urlHost = new URL(c.req.url).hostname
-          .replace(/^\[|\]$/g, "")
-          .toLowerCase();
-        if (!LOOPBACK_HOSTS.has(urlHost)) {
-          return c.json({ error: "Forbidden: non-loopback Host" }, 403);
-        }
-      } catch {
-        return c.json({ error: "Forbidden: invalid request URL" }, 403);
-      }
     }
 
     const origin = c.req.header("origin");
@@ -492,7 +518,12 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       }
     }
 
-    if (requireApiToken) {
+    const isPublicThemeAsset =
+      c.req.method.toUpperCase() === "GET" &&
+      (c.req.path === "/api/theme/custom.css" ||
+        c.req.path.startsWith("/api/theme/assets/"));
+
+    if (requireApiToken && !isPublicThemeAsset) {
       const provided = c.req.header("x-doppo-token") ?? "";
       const expectedBuf = Buffer.from(apiToken, "utf8");
       const providedBuf = Buffer.from(provided, "utf8");
@@ -529,7 +560,18 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     const html = rawHtml.includes("</head>")
       ? rawHtml.replace("</head>", `  ${tokenMeta}\n</head>`)
       : `${tokenMeta}\n${rawHtml}`;
-    return c.html(html);
+    return c.html(html, 200, { "Cache-Control": "no-store" });
+  });
+
+  app.get("/theme-init.js", (c) => {
+    const file = path.join(options.uiDir, "theme-init.js");
+    if (!fs.existsSync(file)) {
+      return c.text("theme-init.js not found", 404);
+    }
+    const js = fs.readFileSync(file, "utf8");
+    return c.body(js, 200, {
+      "Content-Type": "application/javascript; charset=utf-8",
+    });
   });
 
   app.get("/app.js", (c) => {

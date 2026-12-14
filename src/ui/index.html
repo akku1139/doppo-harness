@@ -2,15 +2,7 @@
 <html lang="ja" data-theme="sky-day">
 <head>
   <meta charset="utf-8">
-  <script>
-    // Restore the sky theme before first paint so the gradient never flashes.
-    try {
-      document.documentElement.dataset.theme =
-        localStorage.getItem("doppo:theme") === "sky-twilight" ? "sky-twilight" : "sky-day";
-    } catch {
-      document.documentElement.dataset.theme = "sky-day";
-    }
-  </script>
+  <script src="/theme-init.js"></script>
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>doppo — local agent harness</title>
 
