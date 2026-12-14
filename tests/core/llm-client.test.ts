@@ -1,11 +1,19 @@
 import { describe, it, expect, vi } from "vitest";
-import { DEFAULT_SETTINGS } from "../../src/config/settings.js";
+import { DEFAULT_SETTINGS, type Settings } from "../../src/config/settings.js";
 import {
+  buildPromptCacheProviderOptions,
   buildReasoningProviderOptions,
   createAiSdkLlmClient,
+  supportsAnthropicPromptCaching,
   toModelMessages,
 } from "../../src/core/llm-client.js";
 import type { Msg } from "../../src/core/types.js";
+
+function settingsWith(
+  overrides: Pick<Settings, "provider" | "model" | "endpoint_url">,
+): Settings {
+  return { ...DEFAULT_SETTINGS, ...overrides };
+}
 
 const { streamTextMock } = vi.hoisted(() => ({ streamTextMock: vi.fn() }));
 
@@ -206,6 +214,64 @@ describe("buildReasoningProviderOptions", () => {
         reasoning_effort: "xhigh",
       }),
     ).toBeUndefined();
+  });
+});
+
+describe("buildPromptCacheProviderOptions", () => {
+  it("enables OpenRouter automatic prompt caching for a Claude model", () => {
+    const settings = settingsWith({
+      provider: "openrouter",
+      model: "anthropic/claude-3.7-sonnet",
+      endpoint_url: "https://openrouter.ai/api/v1",
+    });
+
+    expect(supportsAnthropicPromptCaching(settings)).toBe(true);
+    expect(buildPromptCacheProviderOptions(settings)).toEqual({
+      harnessOpenaiCompatible: { cache_control: { type: "ephemeral" } },
+    });
+  });
+
+  it("recognizes OpenRouter by endpoint even when the provider id differs", () => {
+    const settings = settingsWith({
+      provider: "custom",
+      model: "anthropic/claude-3.7-sonnet",
+      endpoint_url: "https://openrouter.ai/api/v1",
+    });
+
+    expect(supportsAnthropicPromptCaching(settings)).toBe(true);
+    expect(buildPromptCacheProviderOptions(settings)).toEqual({
+      harnessOpenaiCompatible: { cache_control: { type: "ephemeral" } },
+    });
+  });
+
+  it("never sends the cache field to Anthropic, OpenAI, Gemini, or DeepSeek", () => {
+    const cases: Settings[] = [
+      settingsWith({
+        provider: "anthropic-compatible",
+        model: "claude-sonnet-4-5",
+        endpoint_url: "https://api.anthropic.com/v1",
+      }),
+      settingsWith({
+        provider: "openai-compatible",
+        model: "gpt-4.1-mini",
+        endpoint_url: "https://api.openai.com/v1",
+      }),
+      settingsWith({
+        provider: "gemini",
+        model: "gemini-2.5-pro",
+        endpoint_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+      }),
+      settingsWith({
+        provider: "deepseek",
+        model: "deepseek-chat",
+        endpoint_url: "https://api.deepseek.com/v1",
+      }),
+    ];
+
+    for (const settings of cases) {
+      expect(supportsAnthropicPromptCaching(settings)).toBe(false);
+      expect(buildPromptCacheProviderOptions(settings)).toBeUndefined();
+    }
   });
 });
 

@@ -30,37 +30,46 @@ export function buildReasoningProviderOptions(
 }
 
 /**
- * Whether the configured transport can honor Anthropic-style prompt caching:
- * a Claude model reached through an Anthropic-compatible endpoint, Anthropic
- * directly, or OpenRouter's Anthropic proxy.
+ * Whether the configured transport can honor Anthropic-style prompt caching.
+ * The openai-compatible transport only forwards a top-level `cache_control`
+ * (the OpenRouter auto-breakpoint convention) and Anthropic's own OpenAI
+ * compatibility endpoint rejects unknown fields, so this is deliberately
+ * limited to a Claude model reached through OpenRouter.
  */
 export function supportsAnthropicPromptCaching(settings: Settings): boolean {
   if (detectModelFamily(settings) !== "claude") return false;
   const provider = (settings.provider ?? "").toLowerCase();
   const endpoint = (settings.endpoint_url ?? "").toLowerCase();
-  return (
-    provider === "anthropic-compatible" ||
-    endpoint.includes("api.anthropic.com") ||
-    endpoint.includes("openrouter.ai")
-  );
+  return provider === "openrouter" || endpoint.includes("openrouter.ai");
 }
 
 /**
- * Message-level provider options that mark the static system prompt as a
- * cacheable prefix. Kept separate from `buildReasoningProviderOptions` and
- * shaped as a `SystemModelMessage` option so the openai-compatible transport
- * (which ignores the `anthropic` namespace) cannot break.
+ * Request-level provider options that ask OpenRouter to cache the whole
+ * conversation prefix (system prompt plus in-progress history). The
+ * `@ai-sdk/openai-compatible` transport spreads this namespace onto the
+ * top-level request body, matching OpenRouter's automatic-breakpoint schema.
+ * Returns `undefined` for every transport that must not receive the field.
+ */
+export function buildPromptCacheProviderOptions(
+  settings: Settings,
+): { harnessOpenaiCompatible: { cache_control: { type: "ephemeral" } } } | undefined {
+  if (!supportsAnthropicPromptCaching(settings)) return undefined;
+  return {
+    harnessOpenaiCompatible: { cache_control: { type: "ephemeral" } },
+  };
+}
+
+/**
+ * Returns the system prompt unchanged. Anthropic-style caching is now applied
+ * at the request level by `buildPromptCacheProviderOptions`; the previous
+ * message-level `providerOptions.anthropic` was ignored by the
+ * openai-compatible transport. The signature is kept for callers.
  */
 export function buildSystemMessage(
   system: string,
-  settings: Settings,
+  _settings: Settings,
 ): string | SystemModelMessage {
-  if (!supportsAnthropicPromptCaching(settings)) return system;
-  return {
-    role: "system",
-    content: system,
-    providerOptions: { anthropic: { cacheControl: { type: "ephemeral" } } },
-  };
+  return system;
 }
 
 export interface LlmTurnRequest {
@@ -260,8 +269,16 @@ export function createAiSdkLlmClient(settings: Settings): LlmClient {
     name: "harness-openai-compatible",
     baseURL: normalizeEndpointBaseUrl(settings.endpoint_url),
     apiKey: settings.api_key.trim() || undefined,
+    // Cloud providers need `stream_options.include_usage` to emit token usage
+    // (including cache reads) on streaming responses; local endpoints may reject
+    // it, so it is enabled only for non-custom providers.
+    ...(settings.provider !== "custom" ? { includeUsage: true } : {}),
   });
-  const providerOptions = buildReasoningProviderOptions(settings);
+  const providerOptions = {
+    ...buildReasoningProviderOptions(settings),
+    ...buildPromptCacheProviderOptions(settings),
+  };
+  const hasProviderOptions = Object.keys(providerOptions).length > 0;
   const preserveToolReasoning = detectModelFamily(settings) === "deepseek";
 
   return {
@@ -277,7 +294,7 @@ export function createAiSdkLlmClient(settings: Settings): LlmClient {
         toolChoice: hasTools ? "auto" : undefined,
         maxOutputTokens: req.maxTokens,
         abortSignal: req.abortSignal,
-        ...(providerOptions ? { providerOptions } : {}),
+        ...(hasProviderOptions ? { providerOptions } : {}),
       });
 
       const text = await consumeStreamParts(result.fullStream, {
