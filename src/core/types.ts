@@ -96,6 +96,13 @@ export type HarnessEvent =
       summary: string;
     }
   | { type: "notice"; text: string }
+  | {
+      type: "bash-approval-request";
+      id: string;
+      command: string;
+      reasons: string[];
+      timeoutMs: number;
+    }
   | { type: "error"; text: string }
   | { type: "done" };
 

@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { z } from "zod";
 import type { HarnessTool } from "./registry.js";
+import { needsBashApproval } from "./safety/bash-approval.js";
 import { buildSafeChildEnv } from "./safety/env-filter.js";
 
 /** Hard default guards so a noisy command cannot explode the context window. */
@@ -140,9 +141,62 @@ export function createBashTool(): HarnessTool<BashInput> {
     description:
       "PowerShellコマンドを1つ実行する。既定タイムアウト30秒、出力は16000文字で自動的に切り詰め。ファイル検索は repo_overview / find_files / grep_search を優先。",
     inputSchema: BashInputSchema,
-    execute(args, ctx) {
+    async execute(args, ctx) {
+      // Already-stopped runs must never request approval or launch a process.
+      if (ctx.abortSignal.aborted) {
+        return { ok: false, output: "ERROR: bash: aborted by stop signal" };
+      }
+
+      const approvalMode = ctx.bashApprovalMode ?? "never";
+      const approvalCheck = needsBashApproval(
+        approvalMode,
+        args.command,
+        ctx.rootDir,
+        {
+          extraDirs: ctx.extraDirs ? [...ctx.extraDirs] : undefined,
+          doppoHome: ctx.doppoHome,
+        },
+      );
+
+      if (approvalCheck.required) {
+        if (!ctx.requestBashApproval) {
+          return {
+            ok: false,
+            output: [
+              "ERROR: bash approval denied: 承認ハンドラが利用できないため実行を拒否しました。",
+              `理由: ${approvalCheck.reasons.join(" / ")}`,
+              "別のコマンドへ言い換えて回避せず、ユーザーに確認するか安全な代替手段を使用してください。",
+            ].join("\n"),
+          };
+        }
+
+        const decision = await ctx.requestBashApproval({
+          command: args.command,
+          reasons: approvalCheck.reasons,
+        });
+
+        if (ctx.abortSignal.aborted) {
+          return { ok: false, output: "ERROR: bash: aborted by stop signal" };
+        }
+
+        if (!decision.approved) {
+          const detail = decision.timedOut
+            ? "承認待ちがタイムアウトしました"
+            : decision.reason?.trim() || "ユーザーにより拒否されました";
+          return {
+            ok: false,
+            output: [
+              `ERROR: bash approval denied: ${detail}`,
+              `対象理由: ${approvalCheck.reasons.join(" / ")}`,
+              "同じ操作を言い換えて回避せず、ユーザーに方針を確認するか安全な代替手段を使用してください。",
+            ].join("\n"),
+          };
+        }
+      }
+
+      // Execution timeout starts AFTER approval succeeds so thinking/reviewing
+      // the prompt never eats into the command's own timeout_ms budget.
       return new Promise((resolve) => {
-        // Already-stopped runs must never launch a process at all.
         if (ctx.abortSignal.aborted) {
           resolve({ ok: false, output: "ERROR: bash: aborted by stop signal" });
           return;

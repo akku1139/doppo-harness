@@ -21,7 +21,8 @@ Vercel AI SDK Core + Hono 製で、ブラウザ UI から複数のクラウド�
   - `repo_overview` / `read_file` / `read_files` / `find_files` / `grep_search` / `edit_file` / `apply_patch` / `write_file` / `bash` / `read_url`（DNS 固定 SSRF 防御付き）/ `spawn_subagent`（読み取り専用並列調査・effort 自動キャップ）。
   - Playwright MCP（`@playwright/mcp`）に対応し、入力欄下部の **`Playwright`** トグルから 1 クリックで ON/OFF（ブラウザ不要時は OFF でトークン節約）。
 - **シャドウワークスペース（APPROVAL / AUTO APPLY）**
-  - 選択したローカルフォルダを `~/workspace/doppo-workspace/` の staging へ複製（`node_modules` はジャンクション/シンボリックリンク共有）し、本番ファイルを直接破壊せずに差分レビュー（Accept / Reject）または自動反映が可能。
+  - 選択したローカルフォルダを `~/workspace/doppo-workspace/` の staging へ複製（`node_modules` はジャンクション/シンボリックリンク共有）し、ファイル編集ツール（`write_file` / `edit_file` / `apply_patch`）による変更を本番ファイルへ直接反映せず差分レビュー（Accept / Reject）または自動反映できます。
+  - ※ **注意**: シャドウワークスペースによる分離はファイル編集ツールにのみ適用され、`bash` ツール（PowerShell / sh）は OS 上で直接実行されるため隔離されません。代わりに `bash_approval`（既定 `dangerous`、`always` / `never` 切替可）により、ワークスペース外への書き込み・`rm -rf`・`git push`・`curl | sh`・`npm publish`・システム/レジストリ操作などの危険パターン実行前にブラウザ上で承認ダイアログを表示します。
 
 ## クイックスタート
 

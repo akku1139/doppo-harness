@@ -232,4 +232,96 @@ describe("bash output capping", () => {
     expect(res.output).toContain("aborted");
     expect(Date.now() - started).toBeLessThan(5000);
   }, 20_000);
+
+  describe("bash approval gate", () => {
+    it("allows safe commands without prompting in dangerous mode", async () => {
+      const tool = createBashTool();
+      let asked = 0;
+      const command =
+        process.platform === "win32" ? "Write-Output 'safe-ok'" : "echo safe-ok";
+      const res = await tool.execute(
+        { command },
+        {
+          ...ctx(),
+          bashApprovalMode: "dangerous",
+          requestBashApproval: async () => {
+            asked += 1;
+            return { approved: true };
+          },
+        },
+      );
+      expect(asked).toBe(0);
+      expect(res.ok).toBe(true);
+      expect(res.output).toContain("safe-ok");
+    }, 20_000);
+
+    it("denies dangerous commands when requestBashApproval rejects without spawning", async () => {
+      const tool = createBashTool();
+      const marker = path.join(tmpDir, "denied-marker.txt");
+      let capturedReasons: string[] = [];
+      const res = await tool.execute(
+        { command: `rm -rf "${marker}"` },
+        {
+          ...ctx(),
+          bashApprovalMode: "dangerous",
+          requestBashApproval: async (req) => {
+            capturedReasons = req.reasons;
+            return { approved: false, reason: "テストで拒否" };
+          },
+        },
+      );
+      expect(capturedReasons.length).toBeGreaterThan(0);
+      expect(res.ok).toBe(false);
+      expect(res.output).toContain("bash approval denied");
+      expect(res.output).toContain("テストで拒否");
+    });
+
+    it("fails closed when approval is required but no callback is provided", async () => {
+      const tool = createBashTool();
+      const res = await tool.execute(
+        { command: "git push origin main" },
+        { ...ctx(), bashApprovalMode: "dangerous" },
+      );
+      expect(res.ok).toBe(false);
+      expect(res.output).toContain("bash approval denied");
+    });
+
+    it("prompts for every command when mode is always and executes when approved", async () => {
+      const tool = createBashTool();
+      let asked = 0;
+      const command =
+        process.platform === "win32" ? "Write-Output 'always-ok'" : "echo always-ok";
+      const res = await tool.execute(
+        { command },
+        {
+          ...ctx(),
+          bashApprovalMode: "always",
+          requestBashApproval: async () => {
+            asked += 1;
+            return { approved: true };
+          },
+        },
+      );
+      expect(asked).toBe(1);
+      expect(res.ok).toBe(true);
+      expect(res.output).toContain("always-ok");
+    }, 20_000);
+
+    it("returns timeout denial when approval times out", async () => {
+      const tool = createBashTool();
+      const res = await tool.execute(
+        { command: "npm publish" },
+        {
+          ...ctx(),
+          bashApprovalMode: "dangerous",
+          requestBashApproval: async () => ({
+            approved: false,
+            timedOut: true,
+          }),
+        },
+      );
+      expect(res.ok).toBe(false);
+      expect(res.output).toContain("タイムアウト");
+    });
+  });
 });

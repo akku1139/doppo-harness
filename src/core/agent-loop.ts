@@ -1,7 +1,11 @@
 import type { Settings, ToolProtocol } from "../config/settings.js";
 import type { LogWriter } from "../observability/jsonl-logger.js";
 import type { ConsoleReporter } from "../observability/console-logger.js";
-import type { SpawnSubagentFn, ToolRegistry } from "../tools/registry.js";
+import type {
+  RequestBashApprovalFn,
+  SpawnSubagentFn,
+  ToolRegistry,
+} from "../tools/registry.js";
 import { CircuitBreaker } from "./circuit-breaker.js";
 import {
   COMPACTION_SYSTEM_PROMPT,
@@ -96,6 +100,10 @@ export interface RunAgentLoopParams {
    * `false`.
    */
   enableModelAdaptation?: boolean;
+  /** Interactive bash approval callback wired by the host (server/CLI). */
+  requestBashApproval?: RequestBashApprovalFn;
+  /** Doppo home directory used to classify writes to agent config/data as dangerous. */
+  doppoHome?: string;
 }
 
 /** Terminal outcome of a run, used by callers such as the subagent runner. */
@@ -247,6 +255,8 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
     onComplete,
     spawnSubagent,
     memoryStore,
+    requestBashApproval,
+    doppoHome,
   } = params;
 
   const reporter = consoleReporter;
@@ -312,6 +322,10 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
     spawnSubagent,
     memoryStore,
     bashEnvAllowlist: settings.bash_env_allowlist,
+    bashApprovalMode: settings.bash_approval,
+    requestBashApproval,
+    extraDirs: session.extraDirs,
+    doppoHome,
   };
 
   // The protocol can be downgraded to `text` mid-run when a provider that the

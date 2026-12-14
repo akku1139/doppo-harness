@@ -497,6 +497,14 @@
               <option value="auto">auto（ターン終了で自動反映）</option>
             </select>
           </div>
+          <div class="field">
+            <label class="field-label" for="bashApprovalSelect">Bash 承認</label>
+            <select class="select" id="bashApprovalSelect">
+              <option value="dangerous">危険なコマンドのみ承認（既定）</option>
+              <option value="always">すべての bash 実行を承認</option>
+              <option value="never">承認なし（自動実行）</option>
+            </select>
+          </div>
           <div class="field span-2">
             <div class="checkbox-row">
               <div>
@@ -515,6 +523,28 @@
       <div class="modal-foot">
         <button class="btn btn-secondary" id="cancelSettingsBtn" type="button">キャンセル</button>
         <button class="btn btn-primary" id="saveSettingsBtn" type="button">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= Bash Approval Modal ================= -->
+  <div class="modal-overlay hidden" id="bashApprovalModal" role="dialog" aria-modal="true" aria-labelledby="bashApprovalTitle">
+    <div class="modal bash-approval">
+      <div class="modal-head">
+        <span class="modal-title" id="bashApprovalTitle">Bash 実行の承認</span>
+        <span class="approval-queue-badge hidden" id="bashApprovalQueue"></span>
+      </div>
+      <div class="modal-body">
+        <p class="approval-lead">危険な可能性があるコマンドです。実行してよいか確認してください。</p>
+        <ul class="approval-reasons" id="bashApprovalReasons"></ul>
+        <pre class="approval-cmd" id="bashApprovalCmd"></pre>
+        <div class="approval-meta">
+          この確認は <span id="bashApprovalTimeout"></span> 秒で自動的に拒否されます。
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-secondary approval-deny" id="bashApprovalDeny" type="button">拒否</button>
+        <button class="btn btn-primary" id="bashApprovalApprove" type="button">許可して実行</button>
       </div>
     </div>
   </div>

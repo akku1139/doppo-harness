@@ -19,7 +19,10 @@ import type { SkillEntry } from "../core/skill-index.js";
 
 export { ToolRegistry } from "./registry.js";
 export type {
+  BashApprovalDecision,
+  BashApprovalRequest,
   HarnessTool,
+  RequestBashApprovalFn,
   ToolContext,
   ToolExecutionResult,
 } from "./registry.js";

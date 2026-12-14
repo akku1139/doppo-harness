@@ -43,6 +43,14 @@
   const settingsModal = $("settingsModal");
   const settingsError = $("settingsError");
 
+  const bashApprovalModal = $("bashApprovalModal");
+  const bashApprovalQueueEl = $("bashApprovalQueue");
+  const bashApprovalReasons = $("bashApprovalReasons");
+  const bashApprovalCmd = $("bashApprovalCmd");
+  const bashApprovalTimeout = $("bashApprovalTimeout");
+  const bashApprovalApprove = $("bashApprovalApprove");
+  const bashApprovalDeny = $("bashApprovalDeny");
+
   const workspaceTriggerBtn = $("workspaceTriggerBtn");
   const workspaceTriggerName = $("workspaceTriggerName");
   const workspaceMenu = $("workspaceMenu");
@@ -178,6 +186,11 @@
   let autoScroll = true;
   let workspaceSnapshot = null;
   let currentApplyMode = "approval";
+  // FIFO queue of bash commands awaiting explicit user approval. The active
+  // item is rendered in #bashApprovalModal; the rest wait here.
+  const bashApprovalQueue = [];
+  let activeBashApproval = null;
+  let bashApprovalPosting = false;
   let modelCatalog = null;
   let modelDraft = {
     provider: "openai-compatible",
@@ -2780,7 +2793,11 @@
         applyRunStatus(ev);
         break;
       }
+      case "bash-approval-request":
+        enqueueBashApproval(ev);
+        break;
       case "error":
+        clearBashApprovals();
         ensureCurrentTurn().appendAlert(ev.text, true);
         lastRunHadError = true;
         applyRunStatus(ev);
@@ -2788,15 +2805,141 @@
       case "done": {
         // The terminal stream event: always settle out of "思考中"/"ツール実行中"
         // so the header can never be left stuck on a running state.
+        clearBashApprovals();
         const hasErr = currentTurn ? currentTurn.hasError : false;
         lastRunHadError = hasErr;
         finalizeCurrentTurn();
         applyRunStatus(ev, { hasError: hasErr });
         break;
       }
+      case "abort":
+        clearBashApprovals();
+        applyRunStatus(ev);
+        break;
     }
     // Single source of truth for the run phase + spinner sweep.
     transitionRunState(ev);
+  }
+
+  // =========================================================================
+  // Bash approval gate
+  // =========================================================================
+
+  function setBashApprovalButtonsDisabled(disabled) {
+    if (bashApprovalApprove) bashApprovalApprove.disabled = disabled;
+    if (bashApprovalDeny) bashApprovalDeny.disabled = disabled;
+  }
+
+  function renderBashApproval() {
+    if (!bashApprovalModal) return;
+    const item = activeBashApproval;
+    if (!item) {
+      bashApprovalModal.classList.add("hidden");
+      return;
+    }
+    // All dynamic content is written with textContent (never innerHTML) so a
+    // model-supplied command/reason can never inject markup.
+    if (bashApprovalCmd) bashApprovalCmd.textContent = item.command || "";
+    if (bashApprovalReasons) {
+      bashApprovalReasons.textContent = "";
+      for (const reason of item.reasons) {
+        const li = document.createElement("li");
+        li.textContent = reason;
+        bashApprovalReasons.appendChild(li);
+      }
+      bashApprovalReasons.classList.toggle("hidden", item.reasons.length === 0);
+    }
+    if (bashApprovalTimeout) {
+      const seconds = Math.max(0, Math.round(Number(item.timeoutMs || 0) / 1000));
+      bashApprovalTimeout.textContent = String(seconds);
+    }
+    if (bashApprovalQueueEl) {
+      const total = bashApprovalQueue.length + 1;
+      bashApprovalQueueEl.textContent = `待機 ${total} 件`;
+      bashApprovalQueueEl.classList.toggle("hidden", total <= 1);
+    }
+    bashApprovalModal.classList.remove("hidden");
+  }
+
+  function enqueueBashApproval(ev) {
+    if (!ev || !ev.id) return;
+    const id = String(ev.id);
+    if (
+      activeBashApproval &&
+      activeBashApproval.id === id
+    ) {
+      return;
+    }
+    if (bashApprovalQueue.some((q) => q.id === id)) return;
+    const item = {
+      id,
+      command: String(ev.command || ""),
+      reasons: Array.isArray(ev.reasons) ? ev.reasons.map((r) => String(r)) : [],
+      timeoutMs: Number(ev.timeoutMs || 0),
+    };
+    if (activeBashApproval) {
+      bashApprovalQueue.push(item);
+      renderBashApproval();
+      return;
+    }
+    activeBashApproval = item;
+    bashApprovalPosting = false;
+    setBashApprovalButtonsDisabled(false);
+    renderBashApproval();
+    if (bashApprovalApprove) bashApprovalApprove.focus();
+  }
+
+  function advanceBashApproval() {
+    activeBashApproval = bashApprovalQueue.length > 0 ? bashApprovalQueue.shift() : null;
+    bashApprovalPosting = false;
+    setBashApprovalButtonsDisabled(false);
+    renderBashApproval();
+    if (activeBashApproval && bashApprovalApprove) bashApprovalApprove.focus();
+  }
+
+  async function resolveBashApproval(approved, reason) {
+    if (!activeBashApproval || bashApprovalPosting) return;
+    const item = activeBashApproval;
+    bashApprovalPosting = true;
+    setBashApprovalButtonsDisabled(true);
+    const body = { approved: Boolean(approved) };
+    if (!approved && reason) body.reason = reason;
+    try {
+      const res = await fetch(`/api/bash-approval/${encodeURIComponent(item.id)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        showToast(await res.text(), "error");
+        bashApprovalPosting = false;
+        setBashApprovalButtonsDisabled(false);
+        return;
+      }
+    } catch (err) {
+      reportError(err, "Bash 承認リクエスト");
+      bashApprovalPosting = false;
+      setBashApprovalButtonsDisabled(false);
+      return;
+    }
+    advanceBashApproval();
+  }
+
+  // A finished run (done/error/abort/stop/thread switch) must never leave a
+  // stale approval dialog on screen.
+  function clearBashApprovals() {
+    bashApprovalQueue.length = 0;
+    activeBashApproval = null;
+    bashApprovalPosting = false;
+    setBashApprovalButtonsDisabled(false);
+    if (bashApprovalModal) bashApprovalModal.classList.add("hidden");
+    if (bashApprovalQueueEl) {
+      bashApprovalQueueEl.textContent = "";
+      bashApprovalQueueEl.classList.add("hidden");
+    }
+    if (bashApprovalReasons) bashApprovalReasons.textContent = "";
+    if (bashApprovalCmd) bashApprovalCmd.textContent = "";
+    if (bashApprovalTimeout) bashApprovalTimeout.textContent = "";
   }
 
   // =========================================================================
@@ -3538,6 +3681,7 @@
     setValue("compactionThreshold", s.compaction_threshold_tokens || 180000);
     setValue("applyMode", s.apply_mode || "approval");
     renderApplyMode(s.apply_mode || "approval");
+    setValue("bashApprovalSelect", s.bash_approval || "dangerous");
     renderCatalogControls(
       s.provider || "openai-compatible",
       s.model || "",
@@ -3594,6 +3738,9 @@
             $("compactionThreshold") ? $("compactionThreshold").value : 0,
           ),
           apply_mode: $("applyMode") ? $("applyMode").value : currentApplyMode,
+          bash_approval: $("bashApprovalSelect")
+            ? $("bashApprovalSelect").value
+            : "dangerous",
         }),
       });
       if (!r.ok) {
@@ -3752,6 +3899,7 @@
   // aborted stream's `finally` detects it is no longer the current run and does
   // not touch the replacement timeline or composer.
   function abortActiveRun() {
+    clearBashApprovals();
     const controller = runAbortController;
     if (!controller) return;
     runAbortController = null;
@@ -3784,6 +3932,7 @@
       } catch (err) {
         reportError(err, "停止リクエスト");
       }
+      clearBashApprovals();
       return;
     }
     if (submitInFlight) return;
@@ -3896,6 +4045,7 @@
       if (isCurrentRun) {
         runAbortController = null;
         submitInFlight = false;
+        clearBashApprovals();
         if (currentTurn) finalizeCurrentTurn();
         // Terminal sweep: no thinking spinner may survive the stream.
         transitionRunState(null, { streamEnd: true });
@@ -4172,8 +4322,26 @@
       if (e.target === settingsModal) closeSettingsModal();
     });
   }
+  if (bashApprovalModal) {
+    bashApprovalModal.addEventListener("click", (e) => {
+      if (e.target === bashApprovalModal) {
+        void resolveBashApproval(false, "ユーザーにより拒否されました");
+      }
+    });
+  }
+  if (bashApprovalApprove) {
+    bashApprovalApprove.addEventListener("click", () => void resolveBashApproval(true));
+  }
+  if (bashApprovalDeny) {
+    bashApprovalDeny.addEventListener("click", () =>
+      void resolveBashApproval(false, "ユーザーにより拒否されました"),
+    );
+  }
 
   function visibleModal() {
+    if (bashApprovalModal && !bashApprovalModal.classList.contains("hidden")) {
+      return bashApprovalModal;
+    }
     if (settingsModal && !settingsModal.classList.contains("hidden")) {
       return settingsModal;
     }
@@ -4218,6 +4386,10 @@
     if (e.isComposing || e.keyCode === 229) return;
     if (e.key === "Tab" && trapModalTab(e)) return;
     if (e.key === "Escape") {
+      if (bashApprovalModal && !bashApprovalModal.classList.contains("hidden")) {
+        void resolveBashApproval(false, "ユーザーにより拒否されました");
+        return;
+      }
       if (settingsModal && !settingsModal.classList.contains("hidden")) closeSettingsModal();
       if (workspaceModal && !workspaceModal.classList.contains("hidden")) closeWorkspaceModal();
       if (workspaceMenu && !workspaceMenu.classList.contains("hidden")) {

@@ -46,7 +46,13 @@ import {
 } from "../core/text-protocol.js";
 import { JsonlLogger } from "../observability/jsonl-logger.js";
 import type { ConsoleReporter } from "../observability/console-logger.js";
-import { createDefaultRegistry, createSideQaRegistry, type ToolRegistry } from "../tools/index.js";
+import {
+  createDefaultRegistry,
+  createSideQaRegistry,
+  type BashApprovalDecision,
+  type BashApprovalRequest,
+  type ToolRegistry,
+} from "../tools/index.js";
 import { discoverSkills, renderSkillIndex, truncateSkillBody, type SkillEntry } from "../core/skill-index.js";
 import { fetchProviderModels } from "./provider-models.js";
 import { formatSseFrame } from "./sse.js";
@@ -143,6 +149,11 @@ export interface CreateHarnessAppOptions {
    * live-model routes. Defaults to the global `fetch` (tests pass a mock).
    */
   fetchProviderModelsImpl?: typeof fetch;
+  /**
+   * Maximum time (ms) a bash approval prompt waits for a user decision before
+   * auto-denying. Defaults to 120_000 (2 minutes). Overridable in tests.
+   */
+  bashApprovalTimeoutMs?: number;
 }
 
 export function createHarnessApp(options: CreateHarnessAppOptions): {
@@ -173,6 +184,49 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
         reporter?.error?.(`MCP server "${serverName}" failed: ${message}`);
       },
     });
+
+  const bashApprovalTimeoutMs = Math.max(
+    50,
+    options.bashApprovalTimeoutMs ?? 120_000,
+  );
+  interface PendingBashApproval {
+    threadId: string;
+    resolve: (decision: BashApprovalDecision) => void;
+    settled: boolean;
+    timer: ReturnType<typeof setTimeout>;
+  }
+  const pendingBashApprovals = new Map<string, PendingBashApproval>();
+  const resolvedBashApprovalIds = new Set<string>();
+  const recordResolvedApprovalId = (id: string): void => {
+    resolvedBashApprovalIds.add(id);
+    if (resolvedBashApprovalIds.size > 200) {
+      const oldest = resolvedBashApprovalIds.values().next().value;
+      if (oldest) resolvedBashApprovalIds.delete(oldest);
+    }
+  };
+  const settlePendingApproval = (
+    id: string,
+    decision: BashApprovalDecision,
+  ): boolean => {
+    const entry = pendingBashApprovals.get(id);
+    if (!entry || entry.settled) return false;
+    entry.settled = true;
+    clearTimeout(entry.timer);
+    pendingBashApprovals.delete(id);
+    recordResolvedApprovalId(id);
+    entry.resolve(decision);
+    return true;
+  };
+  const cancelPendingApprovalsForThread = (
+    threadId: string,
+    reason: string,
+  ): void => {
+    for (const [id, entry] of Array.from(pendingBashApprovals.entries())) {
+      if (entry.threadId === threadId) {
+        settlePendingApproval(id, { approved: false, reason });
+      }
+    }
+  };
 
   const state: HarnessState = {
     settings: loadSettings(options.configPath),
@@ -550,6 +604,8 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       auto_compaction: s.auto_compaction,
       compaction_threshold_tokens: s.compaction_threshold_tokens,
       apply_mode: s.apply_mode,
+      bash_approval: s.bash_approval,
+      bash_env_allowlist: s.bash_env_allowlist,
       mcp_servers: s.mcp_servers,
       version: appVersion,
       has_key: s.api_key.trim().length > 0,
@@ -1695,6 +1751,55 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
                 enableModelAdaptation: options.createLlmClient === undefined,
                 spawnSubagent,
                 memoryStore,
+                doppoHome:
+                  process.env.DOPPO_HOME?.trim() || path.dirname(state.configPath),
+                requestBashApproval: (req: BashApprovalRequest) => {
+                  if (controller.signal.aborted) {
+                    return Promise.resolve({
+                      approved: false,
+                      reason: "実行が中断されました",
+                    });
+                  }
+                  const id = crypto.randomUUID();
+                  return new Promise<BashApprovalDecision>((resolve) => {
+                    const onAbort = () => {
+                      settlePendingApproval(id, {
+                        approved: false,
+                        reason: "実行が中断されました",
+                      });
+                    };
+                    const wrappedResolve = (decision: BashApprovalDecision) => {
+                      controller.signal.removeEventListener("abort", onAbort);
+                      resolve(decision);
+                    };
+                    const timer = setTimeout(() => {
+                      settlePendingApproval(id, {
+                        approved: false,
+                        timedOut: true,
+                        reason: "承認待ちがタイムアウトしました",
+                      });
+                    }, bashApprovalTimeoutMs);
+                    if (typeof timer.unref === "function") {
+                      timer.unref();
+                    }
+                    pendingBashApprovals.set(id, {
+                      threadId,
+                      resolve: wrappedResolve,
+                      settled: false,
+                      timer,
+                    });
+                    controller.signal.addEventListener("abort", onAbort, {
+                      once: true,
+                    });
+                    emit({
+                      type: "bash-approval-request",
+                      id,
+                      command: req.command,
+                      reasons: req.reasons,
+                      timeoutMs: bashApprovalTimeoutMs,
+                    });
+                  });
+                },
                 runAuditor: auditorEnabled
                   ? (req: AuditRequest) =>
                       runAuditor(
@@ -1739,6 +1844,10 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
               emit({ type: "error", text: msg });
               emit({ type: "done" });
             } finally {
+              cancelPendingApprovalsForThread(
+                threadId,
+                "実行が終了したため保留中の承認をキャンセルしました",
+              );
               state.threads.touchThread(threadId);
               // Release the run lock immediately after the agent loop emits `done`
               // so a follow-up user message never hits 409 while title work finishes.
@@ -1787,6 +1896,10 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
           })();
         },
         cancel() {
+          cancelPendingApprovalsForThread(
+            threadId,
+            "クライアント接続が切断されたため承認をキャンセルしました",
+          );
           controller.abort();
         },
       });
@@ -1812,6 +1925,32 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
         Connection: "keep-alive",
       },
     });
+  });
+
+  app.post("/api/bash-approval/:id", async (c) => {
+    const id = c.req.param("id");
+    const body = await readJsonObject(c);
+    if (!body || typeof body.approved !== "boolean") {
+      return c.text("approved (boolean) が必要です", 400);
+    }
+    const reason =
+      typeof body.reason === "string" && body.reason.trim().length > 0
+        ? body.reason.trim().slice(0, 500)
+        : undefined;
+    if (resolvedBashApprovalIds.has(id) && !pendingBashApprovals.has(id)) {
+      return c.json(
+        { error: "この承認リクエストは既に処理済みまたは期限切れです" },
+        409,
+      );
+    }
+    const settled = settlePendingApproval(id, {
+      approved: body.approved,
+      reason,
+    });
+    if (!settled) {
+      return c.json({ error: "該当する承認リクエストが見つかりません" }, 404);
+    }
+    return c.json({ ok: true });
   });
 
   app.post("/api/stop", (c) => {

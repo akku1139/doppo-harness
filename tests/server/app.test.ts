@@ -1651,4 +1651,140 @@ describe("Hono Harness Server", () => {
       state.settings.mcp_servers.find((s) => s.name === "playwright")?.enabled,
     ).toBe(true);
   });
+
+  it("emits bash-approval-request SSE, accepts approve/deny via POST /api/bash-approval/:id, and returns 409 on replay", async () => {
+    let turn = 0;
+    const { app, state } = createHarnessApp({
+      rootDir: tmpDir,
+      configPath: path.join(tmpDir, "harness-config.json"),
+      logsDir: path.join(tmpDir, "logs"),
+      uiDir: path.join(tmpDir, "ui"),
+      createLlmClient: () => ({
+        async streamTurn(req, onDelta): Promise<LlmTurnResult> {
+          turn += 1;
+          if (turn === 1) {
+            return {
+              text: "",
+              toolCalls: [
+                {
+                  id: "call_bash_1",
+                  name: "bash",
+                  arguments: JSON.stringify({ command: "git push origin main" }),
+                },
+              ],
+              usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+            };
+          }
+          // Turn 2 should see the denial tool result and respond cleanly without crashing.
+          const lastTool = req.messages.filter((m) => m.role === "tool").pop();
+          const summary =
+            lastTool && lastTool.role === "tool" && lastTool.output.includes("bash approval denied")
+              ? "承認が拒否されたため中止しました。"
+              : "unexpected";
+          onDelta(summary);
+          return {
+            text: summary,
+            toolCalls: [],
+            usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+          };
+        },
+      }),
+    });
+
+    expect(state.settings.bash_approval).toBe("dangerous");
+
+    const runRes = await app.request("/api/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "pushして" }),
+    });
+    expect(runRes.status).toBe(200);
+    const reader = runRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let approvalId: string | null = null;
+    let approvalStatus = 0;
+    let replayStatus = 0;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      if (!approvalId) {
+        const m = buffer.match(/"type":"bash-approval-request","id":"([^"]+)"/);
+        if (m) {
+          approvalId = m[1];
+          const denyRes = await app.request(`/api/bash-approval/${approvalId}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ approved: false, reason: "危険なので拒否" }),
+          });
+          approvalStatus = denyRes.status;
+          const replayRes = await app.request(`/api/bash-approval/${approvalId}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ approved: true }),
+          });
+          replayStatus = replayRes.status;
+        }
+      }
+    }
+
+    expect(approvalId).toBeTruthy();
+    expect(approvalStatus).toBe(200);
+    expect(replayStatus).toBe(409);
+    expect(buffer).toContain("承認が拒否されたため中止しました。");
+    expect(buffer).toContain('"type":"done"');
+  });
+
+  it("auto-denies a pending bash approval when approval timeout expires", async () => {
+    let turn = 0;
+    const { app } = createHarnessApp({
+      rootDir: tmpDir,
+      configPath: path.join(tmpDir, "harness-config.json"),
+      logsDir: path.join(tmpDir, "logs"),
+      uiDir: path.join(tmpDir, "ui"),
+      bashApprovalTimeoutMs: 120,
+      createLlmClient: () => ({
+        async streamTurn(req, onDelta): Promise<LlmTurnResult> {
+          turn += 1;
+          if (turn === 1) {
+            return {
+              text: "",
+              toolCalls: [
+                {
+                  id: "call_bash_timeout",
+                  name: "bash",
+                  arguments: JSON.stringify({ command: "npm publish" }),
+                },
+              ],
+              usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+            };
+          }
+          const lastTool = req.messages.filter((m) => m.role === "tool").pop();
+          const msg =
+            lastTool && lastTool.role === "tool" && lastTool.output.includes("タイムアウト")
+              ? "timed-out-handled"
+              : "unexpected";
+          onDelta(msg);
+          return {
+            text: msg,
+            toolCalls: [],
+            usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+          };
+        },
+      }),
+    });
+
+    const runRes = await app.request("/api/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "publishして" }),
+    });
+    expect(runRes.status).toBe(200);
+    const body = await runRes.text();
+    expect(body).toContain('"type":"bash-approval-request"');
+    expect(body).toContain("timed-out-handled");
+    expect(body).toContain('"type":"done"');
+  });
 });

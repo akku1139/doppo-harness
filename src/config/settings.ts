@@ -47,6 +47,9 @@ export type ToolProtocol = z.infer<typeof ToolProtocolSchema>;
 export const ApplyModeSchema = z.enum(["auto", "approval"]);
 export type ApplyMode = z.infer<typeof ApplyModeSchema>;
 
+export const BashApprovalModeSchema = z.enum(["always", "dangerous", "never"]);
+export type BashApprovalMode = z.infer<typeof BashApprovalModeSchema>;
+
 export const McpServerConfigSchema = z.object({
   name: z.string().trim().min(1).max(64),
   command: z.string().trim().min(1),
@@ -100,6 +103,8 @@ export const SettingsSchema = z.object({
     .default(180_000),
   /** How staged agent changes reach Source: manual approval (default) or auto. */
   apply_mode: ApplyModeSchema.default("approval"),
+  /** Interactive approval policy for `bash` tool execution. */
+  bash_approval: BashApprovalModeSchema.default("dangerous"),
   /** Additional exact environment variable names allowed in bash child processes. */
   bash_env_allowlist: z.array(z.string().trim().min(1)).default(() => []),
   /** Configured stdio MCP servers. Playwright MCP is enabled by default. */
@@ -247,6 +252,7 @@ const SettingsPatchSchema = z.object({
   auto_compaction: z.boolean().optional(),
   compaction_threshold_tokens: z.number().finite().optional(),
   apply_mode: z.string().optional(),
+  bash_approval: z.string().optional(),
   bash_env_allowlist: z.array(z.string().trim().min(1)).optional(),
   mcp_servers: z.array(McpServerConfigSchema).optional(),
 });
@@ -338,6 +344,22 @@ export function applySettingsPatch(
     applyMode = normalized;
   }
 
+  let bashApproval = current.bash_approval;
+  if (patch.bash_approval !== undefined) {
+    const normalized = patch.bash_approval.trim().toLowerCase();
+    if (
+      normalized !== "always" &&
+      normalized !== "dangerous" &&
+      normalized !== "never"
+    ) {
+      return {
+        ok: false,
+        error: "bash_approval は always / dangerous / never のいずれかを指定してください",
+      };
+    }
+    bashApproval = normalized;
+  }
+
   const prevOrigin = tryHttpOrigin(current.endpoint_url);
   const sameOrigin = prevOrigin !== null && prevOrigin === nextOrigin;
   const explicitKey = patch.api_key?.trim() ?? "";
@@ -382,6 +404,7 @@ export function applySettingsPatch(
         ? clampInt(patch.compaction_threshold_tokens, 4_000, 400_000)
         : current.compaction_threshold_tokens,
     apply_mode: applyMode,
+    bash_approval: bashApproval,
     bash_env_allowlist: patch.bash_env_allowlist
       ? [...patch.bash_env_allowlist]
       : [...current.bash_env_allowlist],

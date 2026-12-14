@@ -4,6 +4,22 @@ import type { Session } from "../core/session.js";
 import type { ProjectMemoryStore } from "../core/memory-store.js";
 import type { TurnUsage } from "../core/types.js";
 import { sanitizeJsonSchemaForGemini } from "../core/model-adapter.js";
+import type { BashApprovalMode } from "./safety/bash-approval.js";
+
+export interface BashApprovalRequest {
+  command: string;
+  reasons: string[];
+}
+
+export interface BashApprovalDecision {
+  approved: boolean;
+  reason?: string;
+  timedOut?: boolean;
+}
+
+export type RequestBashApprovalFn = (
+  req: BashApprovalRequest,
+) => Promise<BashApprovalDecision>;
 
 export interface ToolContext {
   rootDir: string;
@@ -14,6 +30,14 @@ export interface ToolContext {
   memoryStore?: ProjectMemoryStore;
   /** Additional exact environment variable names allowed in bash child processes. */
   bashEnvAllowlist?: string[];
+  /** Approval gate mode for bash commands (defaults to "never" when omitted in direct tests). */
+  bashApprovalMode?: BashApprovalMode;
+  /** Interactive approval callback used when `bashApprovalMode` requires confirmation. */
+  requestBashApproval?: RequestBashApprovalFn;
+  /** Extra directories allowed for read/write classification alongside `rootDir`. */
+  extraDirs?: readonly string[];
+  /** Path to doppo home directory (writes here always require approval). */
+  doppoHome?: string;
 }
 
 export interface ToolExecutionResult {
