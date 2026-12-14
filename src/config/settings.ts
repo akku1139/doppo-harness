@@ -100,6 +100,8 @@ export const SettingsSchema = z.object({
     .default(180_000),
   /** How staged agent changes reach Source: manual approval (default) or auto. */
   apply_mode: ApplyModeSchema.default("approval"),
+  /** Additional exact environment variable names allowed in bash child processes. */
+  bash_env_allowlist: z.array(z.string().trim().min(1)).default(() => []),
   /** Configured stdio MCP servers. Playwright MCP is enabled by default. */
   mcp_servers: z.array(McpServerConfigSchema).default(cloneDefaultMcpServers),
 });
@@ -112,6 +114,7 @@ function cloneDefaultSettings(): Settings {
   return {
     ...DEFAULT_SETTINGS,
     provider_keys: { ...DEFAULT_SETTINGS.provider_keys },
+    bash_env_allowlist: [...DEFAULT_SETTINGS.bash_env_allowlist],
     mcp_servers: cloneDefaultMcpServers(),
   };
 }
@@ -244,6 +247,7 @@ const SettingsPatchSchema = z.object({
   auto_compaction: z.boolean().optional(),
   compaction_threshold_tokens: z.number().finite().optional(),
   apply_mode: z.string().optional(),
+  bash_env_allowlist: z.array(z.string().trim().min(1)).optional(),
   mcp_servers: z.array(McpServerConfigSchema).optional(),
 });
 
@@ -378,6 +382,9 @@ export function applySettingsPatch(
         ? clampInt(patch.compaction_threshold_tokens, 4_000, 400_000)
         : current.compaction_threshold_tokens,
     apply_mode: applyMode,
+    bash_env_allowlist: patch.bash_env_allowlist
+      ? [...patch.bash_env_allowlist]
+      : [...current.bash_env_allowlist],
     mcp_servers: patch.mcp_servers ?? current.mcp_servers,
   };
 

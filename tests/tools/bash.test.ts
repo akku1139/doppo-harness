@@ -149,41 +149,69 @@ describe("bash output capping", () => {
     expect(fs.existsSync(marker)).toBe(false);
   });
 
-  it("strips agent config and provider API keys from the child env", () => {
+  it("uses an allowlist for child env and strips secrets such as GITHUB_TOKEN / NPM_TOKEN / AWS_SECRET_ACCESS_KEY", () => {
     const env = buildChildEnv({
       PATH: "/bin",
-      NORMAL_VAR: "ok",
+      LANG: "ja_JP.UTF-8",
+      NORMAL_VAR: "not-allowlisted",
       DOPPO_HOME: "/secret",
       DOPPO_CONFIG: "/secret/config.json",
       OPENAI_API_KEY: "sk-openai",
       ANTHROPIC_API_KEY: "sk-anthropic",
       DEEPSEEK_API_KEY: "sk-deepseek",
+      GITHUB_TOKEN: "ghp_secret",
+      NPM_TOKEN: "npm_secret",
+      AWS_SECRET_ACCESS_KEY: "aws_secret",
+      SSH_AUTH_SOCK: "/tmp/ssh-agent.sock",
     } as NodeJS.ProcessEnv);
 
     expect(env.PATH).toBe("/bin");
-    expect(env.NORMAL_VAR).toBe("ok");
+    expect(env.LANG).toBe("ja_JP.UTF-8");
+    expect(env.NORMAL_VAR).toBeUndefined();
     expect(env.DOPPO_HOME).toBeUndefined();
     expect(env.DOPPO_CONFIG).toBeUndefined();
     expect(env.OPENAI_API_KEY).toBeUndefined();
     expect(env.ANTHROPIC_API_KEY).toBeUndefined();
     expect(env.DEEPSEEK_API_KEY).toBeUndefined();
+    expect(env.GITHUB_TOKEN).toBeUndefined();
+    expect(env.NPM_TOKEN).toBeUndefined();
+    expect(env.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+    expect(env.SSH_AUTH_SOCK).toBeUndefined();
+
+    // Explicit extraAllowlist passes non-DOPPO variables through.
+    const extended = buildChildEnv(
+      {
+        PATH: "/bin",
+        NORMAL_VAR: "allowed-now",
+        DOPPO_HOME: "/still-blocked",
+      } as NodeJS.ProcessEnv,
+      ["NORMAL_VAR", "DOPPO_HOME"],
+    );
+    expect(extended.NORMAL_VAR).toBe("allowed-now");
+    expect(extended.DOPPO_HOME).toBeUndefined();
   });
 
-  it("does not expose DOPPO_* secrets to a real child command", async () => {
+  it("does not expose DOPPO_* or host tokens to a real child command", async () => {
     const tool = createBashTool();
-    const secret = "super-secret-value";
-    process.env.DOPPO_SECRET = secret;
+    const doppoSecret = "super-secret-value";
+    const ghToken = "ghp_real_child_secret";
+    const prevGh = process.env.GITHUB_TOKEN;
+    process.env.DOPPO_SECRET = doppoSecret;
+    process.env.GITHUB_TOKEN = ghToken;
     try {
       const command =
         process.platform === "win32"
-          ? 'Write-Output "DOPPO_SECRET=$env:DOPPO_SECRET"'
-          : 'echo "DOPPO_SECRET=$DOPPO_SECRET"';
+          ? 'Write-Output "DOPPO_SECRET=$env:DOPPO_SECRET GITHUB_TOKEN=$env:GITHUB_TOKEN"'
+          : 'echo "DOPPO_SECRET=$DOPPO_SECRET GITHUB_TOKEN=$GITHUB_TOKEN"';
       const res = await tool.execute({ command }, ctx());
       expect(res.ok).toBe(true);
       expect(res.output).toContain("DOPPO_SECRET=");
-      expect(res.output).not.toContain(secret);
+      expect(res.output).not.toContain(doppoSecret);
+      expect(res.output).not.toContain(ghToken);
     } finally {
       delete process.env.DOPPO_SECRET;
+      if (prevGh === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = prevGh;
     }
   }, 20_000);
 

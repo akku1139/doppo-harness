@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { McpManager, buildMcpToolName, jsonSchemaToZod } from "../../src/core/mcp-client.js";
+import { McpManager, buildMcpChildEnv, buildMcpToolName, jsonSchemaToZod } from "../../src/core/mcp-client.js";
 import { ToolRegistry } from "../../src/tools/registry.js";
 import { Session } from "../../src/core/session.js";
 
@@ -164,5 +164,25 @@ describe("McpManager & McpStdioClient", () => {
     );
     expect(longName.length).toBeLessThanOrEqual(64);
     expect(longName).toMatch(/^mcp_[a-zA-Z0-9_-]+$/);
+  });
+
+  it("filters host secrets from MCP child env while allowing explicit server config.env overlay", () => {
+    const env = buildMcpChildEnv(
+      { CUSTOM_MCP_TOKEN: "explicit-ok" },
+      {
+        PATH: "/usr/bin",
+        GITHUB_TOKEN: "ghp_host_secret",
+        NPM_TOKEN: "npm_host_secret",
+        AWS_SECRET_ACCESS_KEY: "aws_host_secret",
+        DOPPO_HOME: "/secret",
+      } as NodeJS.ProcessEnv,
+    );
+
+    expect(env.PATH).toBe("/usr/bin");
+    expect(env.CUSTOM_MCP_TOKEN).toBe("explicit-ok");
+    expect(env.GITHUB_TOKEN).toBeUndefined();
+    expect(env.NPM_TOKEN).toBeUndefined();
+    expect(env.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+    expect(env.DOPPO_HOME).toBeUndefined();
   });
 });

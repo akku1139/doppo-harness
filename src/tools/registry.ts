@@ -12,6 +12,8 @@ export interface ToolContext {
   spawnSubagent?: SpawnSubagentFn;
   /** Injected by the agent loop when a persistent memory store is configured. */
   memoryStore?: ProjectMemoryStore;
+  /** Additional exact environment variable names allowed in bash child processes. */
+  bashEnvAllowlist?: string[];
 }
 
 export interface ToolExecutionResult {

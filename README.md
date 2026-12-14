@@ -53,6 +53,7 @@ doppo [options]
 ## セキュリティ & キーの扱い
 
 - API キーは `~/.doppo/harness-config.json`（所有者のみ読み取り可 `0o600`）にローカル保存され、ブラウザ API レスポンスやログには一切露出しません。テレメトリ送信はありません。
+- `bash` および MCP サーバーの子プロセス環境変数は**許可リスト方式**（`PATH` / `HOME` / `USERPROFILE` / `TEMP` / `LANG` / 各種開発ランタイム変数など）で最小限のみ継承し、`GITHUB_TOKEN` / `NPM_TOKEN` / `AWS_SECRET_ACCESS_KEY` / `SSH_AUTH_SOCK` / `DOPPO_*` 等は自動的に除外されます。追加で引き継ぎたい変数がある場合は設定の `bash_env_allowlist`（配列）または MCP サーバー個別の `env` で明示指定してください。
 - `/api/*` はループバック Host/Origin/Sec-Fetch-Site 検証に加え、プロセスごとに発行される `X-Doppo-Token` ヘッダーで保護されています。
 - 保存先は環境変数 `DOPPO_HOME` / `DOPPO_CONFIG` / `DOPPO_LOGS_DIR` で変更できます。
 

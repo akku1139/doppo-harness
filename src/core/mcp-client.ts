@@ -4,6 +4,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { z } from "zod";
 import type { HarnessTool, ToolExecutionResult } from "../tools/registry.js";
+import { buildSafeChildEnv } from "../tools/safety/env-filter.js";
 
 export interface McpServerConfig {
   name: string;
@@ -43,24 +44,13 @@ interface PendingRequest {
   timer: NodeJS.Timeout;
 }
 
-function buildMcpChildEnv(
+export function buildMcpChildEnv(
   extraEnv?: Record<string, string>,
+  sourceEnv: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (v === undefined) continue;
-    const upper = k.toUpperCase();
-    if (upper.startsWith("DOPPO_") || upper.endsWith("_API_KEY")) {
-      continue;
-    }
-    env[k] = v;
-  }
-  if (extraEnv) {
-    for (const [k, v] of Object.entries(extraEnv)) {
-      env[k] = v;
-    }
-  }
-  return env;
+  // Apply the same allowlist + secret-denylist policy as bash, then overlay
+  // explicit per-server `config.env` entries so users opt in to MCP secrets.
+  return buildSafeChildEnv(sourceEnv, { overlay: extraEnv });
 }
 
 const WINDOWS_SHELL_METACHARS = /[&|<>^%\r\n`]/;

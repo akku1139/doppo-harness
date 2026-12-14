@@ -305,7 +305,14 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
   const circuitBreaker = new CircuitBreaker(MAX_CIRCUIT_ERRORS);
   const dedup = new ToolCallDeduplicator({ rootDir });
 
-  const toolCtx = { rootDir, session, abortSignal, spawnSubagent, memoryStore };
+  const toolCtx = {
+    rootDir,
+    session,
+    abortSignal,
+    spawnSubagent,
+    memoryStore,
+    bashEnvAllowlist: settings.bash_env_allowlist,
+  };
 
   // The protocol can be downgraded to `text` mid-run when a provider that the
   // user configured as `openai` turns out to emit text-embedded tool calls

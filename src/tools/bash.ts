@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { z } from "zod";
 import type { HarnessTool } from "./registry.js";
+import { buildSafeChildEnv } from "./safety/env-filter.js";
 
 /** Hard default guards so a noisy command cannot explode the context window. */
 export const BASH_DEFAULT_TIMEOUT_MS = 30_000;
@@ -102,22 +103,15 @@ function combineOutput(
 }
 
 /**
- * Copies the parent env for a child command while stripping secrets: agent
- * config (`DOPPO_*`) and provider API keys must never be visible to commands.
+ * Builds a sanitized allowlist-based environment for a bash child process so
+ * tokens/secrets (`GITHUB_TOKEN`, `NPM_TOKEN`, `AWS_*`, `DOPPO_*`, `*_API_KEY`,
+ * etc.) are never exposed while preserving OS & developer runtime variables.
  */
-export function buildChildEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...source };
-  for (const key of Object.keys(env)) {
-    if (
-      key.startsWith("DOPPO_") ||
-      key === "OPENAI_API_KEY" ||
-      key === "ANTHROPIC_API_KEY" ||
-      key.endsWith("_API_KEY")
-    ) {
-      delete env[key];
-    }
-  }
-  return env;
+export function buildChildEnv(
+  source: NodeJS.ProcessEnv = process.env,
+  extraAllowlist?: string[],
+): NodeJS.ProcessEnv {
+  return buildSafeChildEnv(source, { extraAllowlist });
 }
 
 function killProcessTree(pid: number | undefined): void {
@@ -197,7 +191,7 @@ export function createBashTool(): HarnessTool<BashInput> {
             cwd: ctx.rootDir,
             windowsHide: true,
             detached: !isWindows,
-            env: buildChildEnv(),
+            env: buildChildEnv(process.env, ctx.bashEnvAllowlist),
           },
         );
 
