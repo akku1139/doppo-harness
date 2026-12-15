@@ -1,5 +1,15 @@
+import { createAnthropic } from "@ai-sdk/anthropic";
+import { createGoogleGenerativeAI } from "@ai-sdk/google";
+import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
-import { streamText, type ModelMessage, type SystemModelMessage, type ToolSet } from "ai";
+import {
+  streamText,
+  type LanguageModel,
+  type ModelMessage,
+  type SystemModelMessage,
+  type ToolSet,
+} from "ai";
+import type { ProviderOptions } from "@ai-sdk/provider-utils";
 import {
   normalizeEndpointBaseUrl,
   type Settings,
@@ -7,6 +17,196 @@ import {
 import { resolveReasoningEffort } from "../config/model-catalog.js";
 import { detectModelFamily } from "./model-adapter.js";
 import type { Msg, ToolCall, TurnUsage } from "./types.js";
+
+export type NativeTransportKind =
+  | "anthropic"
+  | "openai"
+  | "google"
+  | "openai-compatible";
+
+type TransportSettings = Pick<
+  Settings,
+  "provider" | "endpoint_url" | "model" | "compat_provider"
+>;
+
+function endpointHostname(raw: string | undefined): string | null {
+  const value = (raw ?? "").trim();
+  if (!value) return null;
+  try {
+    return new URL(normalizeEndpointBaseUrl(value)).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+export function resolveNativeTransport(
+  settings: TransportSettings,
+): NativeTransportKind {
+  const provider = (settings.provider ?? "").trim().toLowerCase();
+  const rawEndpoint = (settings.endpoint_url ?? "").trim();
+  const host = endpointHostname(rawEndpoint);
+
+  if (provider === "anthropic-compatible") {
+    if (!rawEndpoint || host === "api.anthropic.com") return "anthropic";
+    return "openai-compatible";
+  }
+  if (provider === "openai-compatible") {
+    if (host === "api.openai.com") return "openai";
+    return "openai-compatible";
+  }
+  if (provider === "gemini") {
+    if (host === "generativelanguage.googleapis.com") return "google";
+    return "openai-compatible";
+  }
+  return "openai-compatible";
+}
+
+export function normalizeAnthropicBaseUrl(url: string): string {
+  const trimmed = url.trim().replace(/\/+$/, "");
+  if (!trimmed) return "https://api.anthropic.com/v1";
+  return trimmed
+    .replace(/\/(messages|chat\/completions)$/i, "")
+    .replace(/\/+$/, "");
+}
+
+export function normalizeGoogleBaseUrl(url: string): string {
+  const trimmed = url.trim().replace(/\/+$/, "");
+  if (!trimmed) return "https://generativelanguage.googleapis.com/v1beta";
+  return trimmed.replace(/\/openai$/i, "").replace(/\/+$/, "");
+}
+
+export function anthropicThinkingBudgetForEffort(
+  effort: string,
+): number | null {
+  switch (effort.trim().toLowerCase()) {
+    case "low":
+      return 4096;
+    case "medium":
+      return 10240;
+    case "high":
+      return 16384;
+    case "xhigh":
+    case "max":
+      return 32000;
+    default:
+      return null;
+  }
+}
+
+function googleThinkingBudgetForEffort(effort: string): number | null {
+  switch (effort.trim().toLowerCase()) {
+    case "minimal":
+      return 1024;
+    case "low":
+      return 4096;
+    case "medium":
+      return 8192;
+    case "high":
+      return 16384;
+    case "xhigh":
+    case "max":
+      return 24576;
+    default:
+      return null;
+  }
+}
+
+export function applyAnthropicMessageCacheBreakpoint(
+  messages: ModelMessage[],
+): ModelMessage[] {
+  let targetIndex = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const role = messages[i]!.role;
+    if (role === "user" || role === "tool") {
+      targetIndex = i;
+      break;
+    }
+  }
+  return messages.map((message, index) => {
+    if (index !== targetIndex) return message;
+    return {
+      ...message,
+      providerOptions: {
+        ...(message.providerOptions ?? {}),
+        anthropic: {
+          ...((message.providerOptions?.anthropic ?? {}) as Record<
+            string,
+            unknown
+          >),
+          cacheControl: { type: "ephemeral" },
+        },
+      },
+    } as ModelMessage;
+  });
+}
+
+/**
+ * The installed native provider packages expose the v4 language-model
+ * specification while the installed `ai` core consumes v3. Their wire shapes
+ * are compatible, so present a v4 model to the SDK as v3. Non-v4 objects
+ * (including test doubles) pass through untouched.
+ */
+function asAiSdkV3Model(model: unknown): LanguageModel {
+  if (
+    !model ||
+    typeof model !== "object" ||
+    (model as { specificationVersion?: string }).specificationVersion !== "v4"
+  ) {
+    return model as LanguageModel;
+  }
+  return new Proxy(model as Record<PropertyKey, unknown>, {
+    get(target, prop) {
+      if (prop === "specificationVersion") return "v3";
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as unknown as LanguageModel;
+}
+
+function isOpenAIResponsesModel(model: string): boolean {
+  const lower = model.toLowerCase();
+  return ["gpt-5", "o1", "o3", "o4", "codex"].some((marker) =>
+    lower.includes(marker),
+  );
+}
+
+function buildNativeProviderOptions(
+  settings: Settings,
+  transport: Exclude<NativeTransportKind, "openai-compatible">,
+): ProviderOptions | undefined {
+  if (transport === "anthropic") {
+    const budgetTokens = anthropicThinkingBudgetForEffort(
+      settings.reasoning_effort,
+    );
+    if (budgetTokens === null) return undefined;
+    return {
+      anthropic: {
+        thinking: { type: "enabled", budgetTokens },
+      },
+    };
+  }
+  if (transport === "openai") {
+    const resolved = resolveReasoningEffort(
+      settings.provider,
+      settings.model,
+      settings.reasoning_effort,
+      settings.compat_provider,
+    );
+    if (!resolved) return undefined;
+    return {
+      openai: { reasoningEffort: resolved.wireEffort },
+    };
+  }
+  const thinkingBudget = googleThinkingBudgetForEffort(
+    settings.reasoning_effort,
+  );
+  if (thinkingBudget === null) return undefined;
+  return {
+    google: {
+      thinkingConfig: { thinkingBudget, includeThoughts: true },
+    },
+  };
+}
 
 /**
  * Maps a configured reasoning effort to the provider request options, or
@@ -60,15 +260,21 @@ export function buildPromptCacheProviderOptions(
 }
 
 /**
- * Returns the system prompt unchanged. Anthropic-style caching is now applied
- * at the request level by `buildPromptCacheProviderOptions`; the previous
- * message-level `providerOptions.anthropic` was ignored by the
- * openai-compatible transport. The signature is kept for callers.
+ * Returns the system prompt unchanged for openai-compatible transports. The
+ * native Anthropic transport returns a SystemModelMessage carrying a prompt
+ * cache breakpoint so the system prompt is cached across turns.
  */
 export function buildSystemMessage(
   system: string,
-  _settings: Settings,
+  settings: Settings,
 ): string | SystemModelMessage {
+  if (resolveNativeTransport(settings) === "anthropic") {
+    return {
+      role: "system",
+      content: system,
+      providerOptions: { anthropic: { cacheControl: { type: "ephemeral" } } },
+    };
+  }
   return system;
 }
 
@@ -262,34 +468,73 @@ export function toModelMessages(
 }
 
 /**
- * Creates a Vercel AI SDK Core v6 LLM client backed by an OpenAI-compatible endpoint.
+ * Creates a Vercel AI SDK Core v6 LLM client. Uses native provider transports
+ * for direct Anthropic, OpenAI, and Google Gemini endpoints and falls back to
+ * the OpenAI-compatible transport for every other provider/proxy.
  */
 export function createAiSdkLlmClient(settings: Settings): LlmClient {
-  const provider = createOpenAICompatible({
-    name: "harness-openai-compatible",
-    baseURL: normalizeEndpointBaseUrl(settings.endpoint_url),
-    apiKey: settings.api_key.trim() || undefined,
-    // Cloud providers need `stream_options.include_usage` to emit token usage
-    // (including cache reads) on streaming responses; local endpoints may reject
-    // it, so it is enabled only for non-custom providers.
-    ...(settings.provider !== "custom" ? { includeUsage: true } : {}),
-  });
-  const providerOptions = {
-    ...buildReasoningProviderOptions(settings),
-    ...buildPromptCacheProviderOptions(settings),
-  };
-  const hasProviderOptions = Object.keys(providerOptions).length > 0;
+  const transport = resolveNativeTransport(settings);
+  let model: LanguageModel;
+  if (transport === "anthropic") {
+    const anthropic = createAnthropic({
+      apiKey: settings.api_key || "no-key",
+      baseURL: normalizeAnthropicBaseUrl(settings.endpoint_url),
+    });
+    model = asAiSdkV3Model(anthropic(settings.model));
+  } else if (transport === "openai") {
+    const openai = createOpenAI({
+      apiKey: settings.api_key || "no-key",
+      baseURL: settings.endpoint_url,
+    });
+    model = asAiSdkV3Model(
+      isOpenAIResponsesModel(settings.model)
+        ? openai.responses(settings.model)
+        : openai.chat(settings.model),
+    );
+  } else if (transport === "google") {
+    const google = createGoogleGenerativeAI({
+      apiKey: settings.api_key || "no-key",
+      baseURL: normalizeGoogleBaseUrl(settings.endpoint_url),
+    });
+    model = asAiSdkV3Model(google(settings.model));
+  } else {
+    const provider = createOpenAICompatible({
+      name: "harness-openai-compatible",
+      baseURL: normalizeEndpointBaseUrl(settings.endpoint_url),
+      apiKey: settings.api_key.trim() || undefined,
+      // Cloud providers need `stream_options.include_usage` to emit token usage
+      // (including cache reads) on streaming responses; local endpoints may reject
+      // it, so it is enabled only for non-custom providers.
+      ...(settings.provider !== "custom" ? { includeUsage: true } : {}),
+    });
+    model = provider.chatModel(settings.model);
+  }
+
+  const providerOptions: ProviderOptions | undefined =
+    transport === "openai-compatible"
+      ? {
+          ...buildReasoningProviderOptions(settings),
+          ...buildPromptCacheProviderOptions(settings),
+        }
+      : buildNativeProviderOptions(settings, transport);
+  const hasProviderOptions =
+    providerOptions !== undefined && Object.keys(providerOptions).length > 0;
   const preserveToolReasoning = detectModelFamily(settings) === "deepseek";
 
   return {
     async streamTurn(req, onDelta, onReasoning) {
       const hasTools = Object.keys(req.tools).length > 0;
+      const baseMessages = toModelMessages(req.messages, settings.tool_protocol, {
+        preserveToolReasoning,
+      });
+      const messages =
+        transport === "anthropic"
+          ? applyAnthropicMessageCacheBreakpoint(baseMessages)
+          : baseMessages;
       const result = streamText({
-        model: provider.chatModel(settings.model),
+        model,
         system: req.system.trim() ? buildSystemMessage(req.system, settings) : undefined,
-        messages: toModelMessages(req.messages, settings.tool_protocol, {
-          preserveToolReasoning,
-        }),
+        messages,
         tools: hasTools ? req.tools : undefined,
         toolChoice: hasTools ? "auto" : undefined,
         maxOutputTokens: req.maxTokens,

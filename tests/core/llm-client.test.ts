@@ -1,9 +1,15 @@
 import { describe, it, expect, vi } from "vitest";
+import type { ModelMessage } from "ai";
 import { DEFAULT_SETTINGS, type Settings } from "../../src/config/settings.js";
 import {
+  anthropicThinkingBudgetForEffort,
+  applyAnthropicMessageCacheBreakpoint,
   buildPromptCacheProviderOptions,
   buildReasoningProviderOptions,
   createAiSdkLlmClient,
+  normalizeAnthropicBaseUrl,
+  normalizeGoogleBaseUrl,
+  resolveNativeTransport,
   supportsAnthropicPromptCaching,
   toModelMessages,
 } from "../../src/core/llm-client.js";
@@ -21,6 +27,231 @@ vi.mock("ai", () => ({ streamText: streamTextMock }));
 vi.mock("@ai-sdk/openai-compatible", () => ({
   createOpenAICompatible: () => ({ chatModel: () => ({}) }),
 }));
+vi.mock("@ai-sdk/anthropic", () => ({
+  createAnthropic: () => () => ({}),
+}));
+vi.mock("@ai-sdk/openai", () => ({
+  createOpenAI: () => ({
+    chat: () => ({}),
+    responses: () => ({}),
+  }),
+}));
+vi.mock("@ai-sdk/google", () => ({
+  createGoogleGenerativeAI: () => () => ({}),
+}));
+
+describe("resolveNativeTransport", () => {
+  it("selects native anthropic for direct Anthropic endpoints or empty endpoint", () => {
+    expect(
+      resolveNativeTransport(
+        settingsWith({
+          provider: "anthropic-compatible",
+          model: "claude-sonnet-4-5",
+          endpoint_url: "https://api.anthropic.com/v1",
+        }),
+      ),
+    ).toBe("anthropic");
+    expect(
+      resolveNativeTransport(
+        settingsWith({
+          provider: "anthropic-compatible",
+          model: "claude-sonnet-4-5",
+          endpoint_url: "",
+        }),
+      ),
+    ).toBe("anthropic");
+  });
+
+  it("keeps a custom Anthropic proxy on the openai-compatible transport", () => {
+    expect(
+      resolveNativeTransport(
+        settingsWith({
+          provider: "anthropic-compatible",
+          model: "claude-sonnet-4-5",
+          endpoint_url: "https://proxy.example.com/v1",
+        }),
+      ),
+    ).toBe("openai-compatible");
+  });
+
+  it("selects native openai only for api.openai.com", () => {
+    expect(
+      resolveNativeTransport(
+        settingsWith({
+          provider: "openai-compatible",
+          model: "gpt-5",
+          endpoint_url: "https://api.openai.com/v1",
+        }),
+      ),
+    ).toBe("openai");
+    expect(
+      resolveNativeTransport(
+        settingsWith({
+          provider: "openai-compatible",
+          model: "gpt-4.1-mini",
+          endpoint_url: "https://proxy.example.com/v1",
+        }),
+      ),
+    ).toBe("openai-compatible");
+  });
+
+  it("selects native google only for generativelanguage.googleapis.com", () => {
+    expect(
+      resolveNativeTransport(
+        settingsWith({
+          provider: "gemini",
+          model: "gemini-2.5-pro",
+          endpoint_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        }),
+      ),
+    ).toBe("google");
+    expect(
+      resolveNativeTransport(
+        settingsWith({
+          provider: "gemini",
+          model: "gemini-2.5-pro",
+          endpoint_url: "https://custom.gemini.example/v1beta/openai",
+        }),
+      ),
+    ).toBe("openai-compatible");
+  });
+
+  it("keeps gateways, local endpoints, and custom providers openai-compatible", () => {
+    const cases: Settings[] = [
+      settingsWith({
+        provider: "openrouter",
+        model: "anthropic/claude-3.7-sonnet",
+        endpoint_url: "https://openrouter.ai/api/v1",
+      }),
+      settingsWith({
+        provider: "commandcode",
+        model: "deepseek/deepseek-v4.1-flash",
+        endpoint_url: "https://api.commandcode.ai/provider/v1",
+      }),
+      settingsWith({
+        provider: "deepseek",
+        model: "deepseek-chat",
+        endpoint_url: "https://api.deepseek.com/v1",
+      }),
+      settingsWith({
+        provider: "custom",
+        model: "qwen3-coder",
+        endpoint_url: "http://localhost:11434/v1",
+      }),
+      settingsWith({
+        provider: "custom",
+        model: "claude-sonnet-4-5",
+        endpoint_url: "https://api.anthropic.com/v1",
+      }),
+      settingsWith({
+        provider: "custom",
+        model: "gpt-5",
+        endpoint_url: "https://api.openai.com/v1",
+      }),
+    ];
+    for (const settings of cases) {
+      expect(resolveNativeTransport(settings)).toBe("openai-compatible");
+    }
+  });
+});
+
+describe("base URL normalization", () => {
+  it("strips /messages and /chat/completions for Anthropic", () => {
+    expect(
+      normalizeAnthropicBaseUrl("https://api.anthropic.com/v1/messages"),
+    ).toBe("https://api.anthropic.com/v1");
+    expect(
+      normalizeAnthropicBaseUrl("https://api.anthropic.com/v1/chat/completions"),
+    ).toBe("https://api.anthropic.com/v1");
+    expect(normalizeAnthropicBaseUrl("https://api.anthropic.com/v1/")).toBe(
+      "https://api.anthropic.com/v1",
+    );
+  });
+
+  it("strips the /openai suffix and trailing slash for Google", () => {
+    expect(
+      normalizeGoogleBaseUrl(
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+      ),
+    ).toBe("https://generativelanguage.googleapis.com/v1beta");
+    expect(
+      normalizeGoogleBaseUrl(
+        "https://generativelanguage.googleapis.com/v1beta/openai/",
+      ),
+    ).toBe("https://generativelanguage.googleapis.com/v1beta");
+    expect(
+      normalizeGoogleBaseUrl("https://generativelanguage.googleapis.com/v1beta"),
+    ).toBe("https://generativelanguage.googleapis.com/v1beta");
+  });
+});
+
+describe("anthropicThinkingBudgetForEffort", () => {
+  it("maps effort levels to Anthropic thinking budgets", () => {
+    expect(anthropicThinkingBudgetForEffort("low")).toBe(4096);
+    expect(anthropicThinkingBudgetForEffort("medium")).toBe(10240);
+    expect(anthropicThinkingBudgetForEffort("high")).toBe(16384);
+    expect(anthropicThinkingBudgetForEffort("xhigh")).toBe(32000);
+    expect(anthropicThinkingBudgetForEffort("max")).toBe(32000);
+    expect(anthropicThinkingBudgetForEffort("none")).toBeNull();
+    expect(anthropicThinkingBudgetForEffort("minimal")).toBeNull();
+  });
+});
+
+describe("applyAnthropicMessageCacheBreakpoint", () => {
+  it("adds a cache breakpoint to the last user message without mutating input", () => {
+    const messages: ModelMessage[] = [
+      { role: "system", content: "sys" },
+      { role: "user", content: "hello" },
+      { role: "assistant", content: "hi" },
+      { role: "user", content: "again" },
+    ];
+
+    const result = applyAnthropicMessageCacheBreakpoint(messages);
+
+    expect(result).not.toBe(messages);
+    expect(result[3]).not.toBe(messages[3]);
+    expect(result[3]?.providerOptions).toEqual({
+      anthropic: { cacheControl: { type: "ephemeral" } },
+    });
+    expect(messages[3]?.providerOptions).toBeUndefined();
+    expect(result[1]?.providerOptions).toBeUndefined();
+  });
+
+  it("targets the last tool message when it is later than the last user message", () => {
+    const messages: ModelMessage[] = [
+      { role: "user", content: "run tool" },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: "c1",
+            toolName: "read_file",
+            input: { path: "a" },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "c1",
+            toolName: "read_file",
+            output: { type: "text", value: "ok" },
+          },
+        ],
+      },
+    ];
+
+    const result = applyAnthropicMessageCacheBreakpoint(messages);
+
+    expect(result[2]?.providerOptions).toEqual({
+      anthropic: { cacheControl: { type: "ephemeral" } },
+    });
+    expect(messages[2]?.providerOptions).toBeUndefined();
+  });
+});
 
 describe("toModelMessages", () => {
   it("does not emit native tool-call parts in text protocol mode", () => {

@@ -4,6 +4,10 @@ import { z } from "zod";
 import type { HarnessTool } from "./registry.js";
 import { createBackup, resolveSafePath, restoreBackup } from "./safety/backup.js";
 import { checkSyntax } from "./safety/syntax-check.js";
+import {
+  formatDiagnosticsBlock,
+  getTypeScriptDiagnostics,
+} from "./safety/diagnostics.js";
 
 const WriteFileInputSchema = z.object({
   path: z.string().min(1),
@@ -59,9 +63,17 @@ export function createWriteFileTool(): HarnessTool<WriteFileInput> {
       }
 
       const bytes = Buffer.byteLength(args.content, "utf8");
+      const diagnostics = getTypeScriptDiagnostics(dest, ctx.rootDir);
+      const diagnosticBlock = formatDiagnosticsBlock(
+        dest,
+        ctx.rootDir,
+        diagnostics,
+      );
       return {
         ok: true,
-        output: `wrote ${bytes} bytes to ${dest}${backupPath ? ` (backup: ${backupPath})` : ""}`,
+        output:
+          `wrote ${bytes} bytes to ${dest}${backupPath ? ` (backup: ${backupPath})` : ""}` +
+          diagnosticBlock,
       };
     },
   };

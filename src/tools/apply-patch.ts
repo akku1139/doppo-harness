@@ -5,6 +5,10 @@ import { createBackup, resolveSafePath, restoreBackup } from "./safety/backup.js
 import { normalizeFsPath } from "./safety/path-utils.js";
 import { checkSyntax } from "./safety/syntax-check.js";
 import {
+  formatDiagnosticsBlock,
+  getTypeScriptDiagnostics,
+} from "./safety/diagnostics.js";
+import {
   applySearchReplace,
   findMatchLineNumbers,
   findNearestMatchSnippet,
@@ -224,7 +228,19 @@ export function createApplyPatchTool(): HarnessTool<ApplyPatchInput> {
           output: lines.join("\n") || "apply_patch: no files were modified",
         };
       }
-      return { ok: true, output: lines.join("\n") };
+      let output = lines.join("\n");
+      for (const write of writes) {
+        const diagnostics = getTypeScriptDiagnostics(
+          write.state.target,
+          ctx.rootDir,
+        );
+        output += formatDiagnosticsBlock(
+          write.state.target,
+          ctx.rootDir,
+          diagnostics,
+        );
+      }
+      return { ok: true, output };
     },
   };
 }
