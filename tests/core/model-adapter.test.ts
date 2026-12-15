@@ -1,12 +1,16 @@
 import { describe, it, expect } from "vitest";
 import { DEFAULT_SETTINGS, type Settings } from "../../src/config/settings.js";
 import {
+  adaptRegistryForModel,
   detectModelFamily,
   getModelProfile,
   isReasoningCapableModel,
   resolveEffectiveMaxTokens,
   sanitizeJsonSchemaForGemini,
 } from "../../src/core/model-adapter.js";
+import { createDefaultRegistry } from "../../src/tools/index.js";
+import { ToolRegistry } from "../../src/tools/registry.js";
+import { z } from "zod";
 
 function makeSettings(overrides: Partial<Settings> = {}): Settings {
   return { ...DEFAULT_SETTINGS, ...overrides };
@@ -253,6 +257,22 @@ describe("getModelProfile", () => {
     expect(profile.parseErrorHint.length).toBeGreaterThan(0);
   });
 
+  it("sets excludedTools per model family", () => {
+    const expectations: Array<[string, string[]]> = [
+      ["claude-sonnet-4-5", ["apply_patch"]],
+      ["gpt-4.1-mini", []],
+      ["gemini-2.5-pro", ["apply_patch"]],
+      ["deepseek-reasoner", ["apply_patch"]],
+      ["llama-3.3-70b-versatile", ["apply_patch", "spawn_subagent"]],
+      ["grok-3", []],
+    ];
+    for (const [model, excludedTools] of expectations) {
+      expect(getModelProfile(makeSettings({ model })).excludedTools).toEqual(
+        excludedTools,
+      );
+    }
+  });
+
   it("gives every family a non-empty directive and parse-error hint", () => {
     for (const model of [
       "claude-sonnet-4-5",
@@ -266,6 +286,64 @@ describe("getModelProfile", () => {
       expect(profile.promptDirective.trim().length).toBeGreaterThan(0);
       expect(profile.parseErrorHint.trim().length).toBeGreaterThan(0);
     }
+  });
+});
+
+describe("adaptRegistryForModel", () => {
+  function registryWith(...names: string[]): ToolRegistry {
+    const registry = new ToolRegistry();
+    for (const name of names) {
+      registry.register({
+        name,
+        description: name,
+        inputSchema: z.object({}),
+        async execute() {
+          return { ok: true, output: name };
+        },
+      });
+    }
+    return registry;
+  }
+
+  it("omits apply_patch for claude while keeping edit_file", () => {
+    const profile = getModelProfile(makeSettings({ model: "claude-sonnet-4-5" }));
+    const adapted = adaptRegistryForModel(
+      createDefaultRegistry(),
+      profile,
+    );
+    const names = adapted.list().map((t) => t.name);
+    expect(names).not.toContain("apply_patch");
+    expect(names).toContain("edit_file");
+  });
+
+  it("omits apply_patch and spawn_subagent for local models", () => {
+    const profile = getModelProfile(
+      makeSettings({ model: "llama-3.3-70b-versatile" }),
+    );
+    const names = adaptRegistryForModel(createDefaultRegistry(), profile)
+      .list()
+      .map((t) => t.name);
+    expect(names).not.toContain("apply_patch");
+    expect(names).not.toContain("spawn_subagent");
+    expect(names).toContain("edit_file");
+  });
+
+  it("keeps both apply_patch and edit_file for openai", () => {
+    const profile = getModelProfile(makeSettings({ model: "gpt-4.1-mini" }));
+    const names = adaptRegistryForModel(createDefaultRegistry(), profile)
+      .list()
+      .map((t) => t.name);
+    expect(names).toContain("apply_patch");
+    expect(names).toContain("edit_file");
+    expect(names).toContain("spawn_subagent");
+  });
+
+  it("does not mutate the source registry", () => {
+    const source = registryWith("apply_patch", "edit_file");
+    const profile = getModelProfile(makeSettings({ model: "claude-sonnet-4-5" }));
+    const adapted = adaptRegistryForModel(source, profile);
+    expect(source.list().map((t) => t.name)).toEqual(["apply_patch", "edit_file"]);
+    expect(adapted.list().map((t) => t.name)).toEqual(["edit_file"]);
   });
 });
 

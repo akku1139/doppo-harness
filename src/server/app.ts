@@ -48,7 +48,11 @@ import {
 import { JsonlLogger } from "../observability/jsonl-logger.js";
 import type { ConsoleReporter } from "../observability/console-logger.js";
 import {
+  MCP_DEFERRED_THRESHOLD,
+  buildDeferredMcpSystemIndex,
+  createCallMcpTool,
   createDefaultRegistry,
+  createSearchMcpToolsTool,
   createSideQaRegistry,
   type BashApprovalDecision,
   type BashApprovalRequest,
@@ -1774,10 +1778,21 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
 
             try {
               let runRegistry = registry;
+              let runSystemSuffix = systemSuffix;
               if (mcpEnabled) {
                 await mcp.waitUntilReady(5_000);
                 const mcpTools = mcp.getTools();
-                if (mcpTools.length > 0) {
+                if (mcpTools.length > MCP_DEFERRED_THRESHOLD) {
+                  // Prefix-cache-safe deferred loading: keep tool schemas small
+                  // and static across turns via search_mcp_tools + call_mcp_tool.
+                  runRegistry = registry.clone();
+                  runRegistry.register(createSearchMcpToolsTool(mcpTools));
+                  runRegistry.register(createCallMcpTool(mcpTools));
+                  const mcpIndex = buildDeferredMcpSystemIndex(mcpTools);
+                  runSystemSuffix = runSystemSuffix
+                    ? `${runSystemSuffix}\n\n${mcpIndex}`
+                    : mcpIndex;
+                } else if (mcpTools.length > 0) {
                   runRegistry = registry.clone();
                   for (const tool of mcpTools) {
                     runRegistry.register(tool);
@@ -1796,7 +1811,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
                 emit,
                 abortSignal: controller.signal,
                 consoleReporter: reporter,
-                systemSuffix,
+                systemSuffix: runSystemSuffix,
                 // Real runs opt into the static model-family prompt directive;
                 // injected (mock) clients keep the byte-identical system prompt.
                 enableModelAdaptation: options.createLlmClient === undefined,

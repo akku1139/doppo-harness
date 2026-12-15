@@ -1,5 +1,6 @@
 import { getModelPreset } from "../config/model-catalog.js";
 import type { Settings } from "../config/settings.js";
+import { ToolRegistry } from "../tools/registry.js";
 
 export type ModelFamily =
   | "claude"
@@ -17,6 +18,8 @@ export interface ModelProfile {
   /** Static, model-specific directive. Compiled once per run to keep the prefix cache stable. */
   promptDirective: string;
   parseErrorHint: string;
+  /** Tool names omitted from the model-facing tool surface for this family. */
+  excludedTools: readonly string[];
 }
 
 type FamilySettings = Pick<Settings, "provider" | "model" | "compat_provider">;
@@ -117,6 +120,7 @@ const PROFILES: Record<ModelFamily, ModelProfile> = {
     ].join("\n"),
     parseErrorHint:
       "ツール呼び出しは正しい JSON として出力し、文字列内のダブルクォートは必ずエスケープしてください。",
+    excludedTools: ["apply_patch"],
   },
   openai: {
     family: "openai",
@@ -127,6 +131,7 @@ const PROFILES: Record<ModelFamily, ModelProfile> = {
       "[model_adaptation] 編集は apply_patch を優先。冗長な中間説明を避け、変更後は速やかに検証コマンドへ進む。独立した read_file は並列実行する。",
     parseErrorHint:
       "ツール引数は厳密な JSON で出力し、文字列内のダブルクォートをエスケープしてください。",
+    excludedTools: [],
   },
   gemini: {
     family: "gemini",
@@ -137,6 +142,7 @@ const PROFILES: Record<ModelFamily, ModelProfile> = {
       "[model_adaptation] 編集は edit_file を優先。ツール出力に現れた事実のみを根拠とし、スキーマに厳密に従う。推測で補完しない。",
     parseErrorHint:
       "スキーマに一致する有効な JSON のみを出力し、文字列内のダブルクォートをエスケープしてください。",
+    excludedTools: ["apply_patch"],
   },
   deepseek: {
     family: "deepseek",
@@ -147,6 +153,7 @@ const PROFILES: Record<ModelFamily, ModelProfile> = {
       "[model_adaptation] 独立した read_file は並列実行し、編集は edit_file を優先。同一ファイルを繰り返し読み直さず、最小ターンで編集と検証へ進む。",
     parseErrorHint:
       "JSON のダブルクォートをエスケープし、ファイル読み取りには read_file を使用して再試行してください。",
+    excludedTools: ["apply_patch"],
   },
   local: {
     family: "local",
@@ -157,6 +164,7 @@ const PROFILES: Record<ModelFamily, ModelProfile> = {
       "[model_adaptation] 1ステップ1目的を守り、編集は edit_file を優先。出力は簡潔に保つ。",
     parseErrorHint:
       "簡潔で有効な JSON を出力し、文字列内のダブルクォートをエスケープしてください。",
+    excludedTools: ["apply_patch", "spawn_subagent"],
   },
   generic: {
     family: "generic",
@@ -167,6 +175,7 @@ const PROFILES: Record<ModelFamily, ModelProfile> = {
       "[model_adaptation] 必要最小限の手順で進め、編集は edit_file を優先する。",
     parseErrorHint:
       "有効な JSON でツールを呼び出し、文字列内のダブルクォートをエスケープしてください。",
+    excludedTools: [],
   },
 };
 
@@ -226,6 +235,24 @@ export function sanitizeJsonSchemaForGemini(schema: unknown): unknown {
 
 export function getModelProfile(settings: FamilySettings): ModelProfile {
   return PROFILES[detectModelFamily(settings)];
+}
+
+/**
+ * Returns a cloned registry with the profile's `excludedTools` omitted. The
+ * source registry is never mutated so the shared base stays intact across runs.
+ */
+export function adaptRegistryForModel(
+  registry: ToolRegistry,
+  profile: ModelProfile,
+): ToolRegistry {
+  const excluded = new Set(profile.excludedTools);
+  const adapted = new ToolRegistry();
+  for (const t of registry.list()) {
+    if (!excluded.has(t.name)) {
+      adapted.register(t);
+    }
+  }
+  return adapted;
 }
 
 /**

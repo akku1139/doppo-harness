@@ -284,6 +284,185 @@ describe("edit_file & write_file safety", () => {
     expect(fs.readFileSync(txtFile, "utf8")).toBe("hello {{{unclosed");
   });
 
+  it("disambiguates identical blocks with start_line and end_line", async () => {
+    const target = path.join(tmpDir, "ranged.txt");
+    fs.writeFileSync(target, "foo\nbar\nfoo\nbar\n", "utf8");
+    seedRead(target);
+
+    const res = await createEditFileTool().execute(
+      {
+        path: "ranged.txt",
+        search: "foo\nbar",
+        replace: "baz",
+        start_line: 3,
+        end_line: 4,
+      },
+      ctx(),
+    );
+    expect(res.ok).toBe(true);
+    expect(fs.readFileSync(target, "utf8")).toBe("foo\nbar\nbaz\n");
+  });
+
+  it("preserves CRLF line endings with a line-range edit", async () => {
+    const target = path.join(tmpDir, "ranged-crlf.txt");
+    fs.writeFileSync(target, "foo\r\nbar\r\nfoo\r\nbar\r\n", "utf8");
+    seedRead(target);
+
+    const res = await createEditFileTool().execute(
+      {
+        path: "ranged-crlf.txt",
+        search: "foo\nbar",
+        replace: "baz",
+        start_line: 3,
+        end_line: 4,
+      },
+      ctx(),
+    );
+    expect(res.ok).toBe(true);
+    expect(fs.readFileSync(target, "utf8")).toBe("foo\r\nbar\r\nbaz\r\n");
+  });
+
+  it("supports start_line only", async () => {
+    const target = path.join(tmpDir, "start-only.txt");
+    fs.writeFileSync(
+      target,
+      "const x = 1;\nconst x = 1;\nconst y = 2;\n",
+      "utf8",
+    );
+    seedRead(target);
+
+    const res = await createEditFileTool().execute(
+      {
+        path: "start-only.txt",
+        search: "const x = 1;",
+        replace: "const x = 2;",
+        start_line: 2,
+      },
+      ctx(),
+    );
+    expect(res.ok).toBe(true);
+    expect(fs.readFileSync(target, "utf8")).toBe(
+      "const x = 1;\nconst x = 2;\nconst y = 2;\n",
+    );
+  });
+
+  it("supports end_line only", async () => {
+    const target = path.join(tmpDir, "end-only.txt");
+    fs.writeFileSync(
+      target,
+      "const x = 1;\nconst x = 1;\nconst y = 2;\n",
+      "utf8",
+    );
+    seedRead(target);
+
+    const res = await createEditFileTool().execute(
+      {
+        path: "end-only.txt",
+        search: "const x = 1;",
+        replace: "const x = 2;",
+        end_line: 1,
+      },
+      ctx(),
+    );
+    expect(res.ok).toBe(true);
+    expect(fs.readFileSync(target, "utf8")).toBe(
+      "const x = 2;\nconst x = 1;\nconst y = 2;\n",
+    );
+  });
+
+  it("rejects an invalid line range where start_line > end_line", async () => {
+    const target = path.join(tmpDir, "bad-range.txt");
+    const original = "a\nb\nc\nd\n";
+    fs.writeFileSync(target, original, "utf8");
+    seedRead(target);
+
+    const res = await createEditFileTool().execute(
+      {
+        path: "bad-range.txt",
+        search: "b",
+        replace: "B",
+        start_line: 4,
+        end_line: 2,
+      },
+      ctx(),
+    );
+    expect(res.ok).toBe(false);
+    expect(res.output).toContain(
+      "ERROR: invalid line range: start_line (4) > end_line (2)",
+    );
+    expect(fs.readFileSync(target, "utf8")).toBe(original);
+  });
+
+  it("rejects a start_line past the end of the file", async () => {
+    const target = path.join(tmpDir, "past-end.txt");
+    const original = "a\nb\nc";
+    fs.writeFileSync(target, original, "utf8");
+    seedRead(target);
+
+    const res = await createEditFileTool().execute(
+      {
+        path: "past-end.txt",
+        search: "a",
+        replace: "A",
+        start_line: 10,
+      },
+      ctx(),
+    );
+    expect(res.ok).toBe(false);
+    expect(res.output).toContain(
+      "ERROR: start_line (10) is past the end of file (3 lines)",
+    );
+    expect(fs.readFileSync(target, "utf8")).toBe(original);
+  });
+
+  it("returns a nearest-match snippet from the file when not found in range", async () => {
+    const target = path.join(tmpDir, "ranged-missing.txt");
+    fs.writeFileSync(
+      target,
+      "const total = computeSum();\nconst other = 1;\n",
+      "utf8",
+    );
+    seedRead(target);
+
+    const res = await createEditFileTool().execute(
+      {
+        path: "ranged-missing.txt",
+        search: "const total = computeSumm();",
+        replace: "x",
+        start_line: 2,
+        end_line: 2,
+      },
+      ctx(),
+    );
+    expect(res.ok).toBe(false);
+    expect(res.output).toContain("L2-L2");
+    expect(res.output).toContain("L1: const total = computeSum();");
+  });
+
+  it("reports offset line numbers for multiple matches inside a range", async () => {
+    const target = path.join(tmpDir, "ranged-dup.txt");
+    const original = "dup\ndup\ndup\n";
+    fs.writeFileSync(target, original, "utf8");
+    seedRead(target);
+
+    const res = await createEditFileTool().execute(
+      {
+        path: "ranged-dup.txt",
+        search: "dup",
+        replace: "DUP",
+        start_line: 2,
+        end_line: 3,
+      },
+      ctx(),
+    );
+    expect(res.ok).toBe(false);
+    expect(res.output).toContain("複数箇所");
+    expect(res.output).toContain("一致した行: L2, L3");
+    expect(res.output).not.toContain("一致した行: L1");
+    expect(res.output).toContain("start_line / end_line");
+    expect(fs.readFileSync(target, "utf8")).toBe(original);
+  });
+
   it("write_file creates parent dirs and rolls back existing file on syntax error", async () => {
     const writeTool = createWriteFileTool();
     const newRes = await writeTool.execute(

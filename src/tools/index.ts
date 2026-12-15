@@ -9,6 +9,7 @@ import { createApplyPatchTool } from "./apply-patch.js";
 import { createListDirTool } from "./list-dir.js";
 import { createFindFilesTool } from "./find-files.js";
 import { createGrepSearchTool } from "./grep-search.js";
+import { createFileOutlineTool } from "./file-outline.js";
 import { createScratchpadTool } from "./scratchpad.js";
 import { createReadMemoryTool, createWriteMemoryTool } from "./memory.js";
 import { createUpdateGoalStateTool } from "./goal-state.js";
@@ -18,6 +19,13 @@ import { createReadUrlTool } from "./read-url.js";
 import type { SkillEntry } from "../core/skill-index.js";
 
 export { ToolRegistry } from "./registry.js";
+export { createFileOutlineTool } from "./file-outline.js";
+export {
+  MCP_DEFERRED_THRESHOLD,
+  buildDeferredMcpSystemIndex,
+  createCallMcpTool,
+  createSearchMcpToolsTool,
+} from "./mcp-deferred.js";
 export type {
   BashApprovalDecision,
   BashApprovalRequest,
@@ -50,6 +58,7 @@ export function createDefaultRegistry(
   registry.register(createListDirTool());
   registry.register(createFindFilesTool());
   registry.register(createGrepSearchTool());
+  registry.register(createFileOutlineTool());
   registry.register(createScratchpadTool());
   registry.register(createReadMemoryTool());
   registry.register(createWriteMemoryTool());
@@ -71,6 +80,7 @@ export function createReadOnlyRegistry(): ToolRegistry {
   registry.register(createReadFileTool());
   registry.register(createFindFilesTool());
   registry.register(createGrepSearchTool());
+  registry.register(createFileOutlineTool());
   registry.register(createListDirTool());
   registry.register(createReadUrlTool());
   return registry;
@@ -89,6 +99,7 @@ export function createAuditorRegistry(): ToolRegistry {
   registry.register(createReadFileTool());
   registry.register(createFindFilesTool());
   registry.register(createGrepSearchTool());
+  registry.register(createFileOutlineTool());
   registry.register(createListDirTool());
   return registry;
 }
@@ -105,6 +116,7 @@ export function createSideQaRegistry(): ToolRegistry {
   registry.register(createReadFilesTool());
   registry.register(createFindFilesTool());
   registry.register(createGrepSearchTool());
+  registry.register(createFileOutlineTool());
   registry.register(createListDirTool());
   registry.register(createRepoOverviewTool());
   registry.register(createReadMemoryTool());

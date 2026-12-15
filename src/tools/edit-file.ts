@@ -15,6 +15,8 @@ const EditFileInputSchema = z.object({
   search: z.string().min(1),
   replace: z.string(),
   replace_all: z.boolean().optional(),
+  start_line: z.number().int().min(1).optional(),
+  end_line: z.number().int().min(1).optional(),
 });
 
 type EditFileInput = z.infer<typeof EditFileInputSchema>;
@@ -28,7 +30,7 @@ export function createEditFileTool(): HarnessTool<EditFileInput> {
   return {
     name: "edit_file",
     description:
-      "read_file 済みファイルを search_replace で編集する。CRLF を維持し、曖昧一致は拒否、構文エラーは自動ロールバックする。複数箇所・複数ファイルは apply_patch を使う。",
+      "read_file 済みファイルを search_replace で編集する。CRLF を維持し、曖昧一致は拒否、構文エラーは自動ロールバックする。一致箇所が重複する場合は任意の start_line / end_line で範囲を絞れる。複数箇所・複数ファイルは apply_patch を使う。",
     inputSchema: EditFileInputSchema,
     async execute(args, ctx) {
       const target = resolveSafePath(ctx.rootDir, args.path);
@@ -55,15 +57,57 @@ export function createEditFileTool(): HarnessTool<EditFileInput> {
       const search = args.search.replace(/\r\n/g, "\n");
       const replace = args.replace.replace(/\r\n/g, "\n");
 
-      const result = applySearchReplace(
-        content,
-        search,
-        replace,
-        Boolean(args.replace_all),
-      );
+      const lines = content.split("\n");
+      const hasRange =
+        args.start_line !== undefined || args.end_line !== undefined;
+      let fromIdx = 0;
+      let toIdx = lines.length;
+      let result: ReturnType<typeof applySearchReplace>;
+
+      if (hasRange) {
+        if (
+          args.start_line !== undefined &&
+          args.end_line !== undefined &&
+          args.start_line > args.end_line
+        ) {
+          return {
+            ok: false,
+            output: `ERROR: invalid line range: start_line (${args.start_line}) > end_line (${args.end_line})`,
+          };
+        }
+        if (
+          args.start_line !== undefined &&
+          args.start_line > lines.length
+        ) {
+          return {
+            ok: false,
+            output: `ERROR: start_line (${args.start_line}) is past the end of file (${lines.length} lines)`,
+          };
+        }
+        fromIdx = (args.start_line ?? 1) - 1;
+        toIdx = Math.min(lines.length, args.end_line ?? lines.length);
+        const sliceText = lines.slice(fromIdx, toIdx).join("\n");
+        result = applySearchReplace(
+          sliceText,
+          search,
+          replace,
+          Boolean(args.replace_all),
+        );
+      } else {
+        result = applySearchReplace(
+          content,
+          search,
+          replace,
+          Boolean(args.replace_all),
+        );
+      }
+
       if (!result.ok) {
         const hintText =
           result.hints.length > 0 ? `\n近い行:\n${result.hints.join("\n")}` : "";
+        const rangeNote = hasRange
+          ? ` [range L${fromIdx + 1}-L${toIdx}]`
+          : "";
         let extra = "";
         if (result.error.includes("not found")) {
           const snippet = findNearestMatchSnippet(content, search);
@@ -73,22 +117,41 @@ export function createEditFileTool(): HarnessTool<EditFileInput> {
               "上記の実ファイル行をそのまま old_string にコピーして再試行してください。";
           }
         } else if (result.error.includes("複数箇所")) {
-          const matchLines = findMatchLineNumbers(content, search);
-          if (matchLines.length > 0) {
-            extra =
-              `\n一致した行: ${matchLines.map((n) => `L${n}`).join(", ")}` +
-              "\n前後の文脈行を含めて一意に指定してください。";
+          if (hasRange) {
+            const sliceText = lines.slice(fromIdx, toIdx).join("\n");
+            const matchLines = findMatchLineNumbers(sliceText, search).map(
+              (n) => n + fromIdx,
+            );
+            if (matchLines.length > 0) {
+              extra =
+                `\n一致した行: ${matchLines.map((n) => `L${n}`).join(", ")}` +
+                "\nstart_line / end_line で範囲を絞るか、前後の文脈行を含めて一意に指定してください。";
+            }
+          } else {
+            const matchLines = findMatchLineNumbers(content, search);
+            if (matchLines.length > 0) {
+              extra =
+                `\n一致した行: ${matchLines.map((n) => `L${n}`).join(", ")}` +
+                "\n前後の文脈行を含めるか、start_line / end_line で範囲を絞って一意に指定してください。";
+            }
           }
         }
         return {
           ok: false,
-          output: `ERROR: ${result.error} (${target})${hintText}${extra}`,
+          output: `ERROR: ${result.error}${rangeNote} (${target})${hintText}${extra}`,
         };
       }
 
-      const updated = hasCRLF
-        ? result.updated.replace(/\n/g, "\r\n")
+      const updatedContent = hasRange
+        ? [
+            ...lines.slice(0, fromIdx),
+            ...result.updated.split("\n"),
+            ...lines.slice(toIdx),
+          ].join("\n")
         : result.updated;
+      const updated = hasCRLF
+        ? updatedContent.replace(/\n/g, "\r\n")
+        : updatedContent;
 
       // Validate in memory BEFORE writing or backing up so a syntax error never
       // leaves a stray .bak file behind.

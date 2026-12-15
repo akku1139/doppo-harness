@@ -42,7 +42,11 @@ import {
 import { autoContinueMessage, pendingWork } from "./goal-store.js";
 import type { ProjectMemoryStore } from "./memory-store.js";
 import type { RunAuditorFn } from "./auditor.js";
-import { getModelProfile, resolveEffectiveMaxTokens } from "./model-adapter.js";
+import {
+  adaptRegistryForModel,
+  getModelProfile,
+  resolveEffectiveMaxTokens,
+} from "./model-adapter.js";
 import type {
   FileChangeRecord,
   HarnessEvent,
@@ -143,9 +147,11 @@ const PARALLEL_SAFE_TOOLS = new Set([
   "read_url",
   "find_files",
   "grep_search",
+  "file_outline",
   "list_dir",
   "repo_overview",
   "read_memory",
+  "search_mcp_tools",
   "spawn_subagent",
 ]);
 
@@ -328,14 +334,26 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
     doppoHome,
   };
 
+  // Adapt tool surface per model family on real runs (opt-in via
+  // `enableModelAdaptation`) so e.g. Claude/DeepSeek/Gemini/Local avoid
+  // redundant or low-accuracy tools while keeping existing tests unchanged.
+  const effectiveRegistry =
+    params.enableModelAdaptation === true
+      ? adaptRegistryForModel(registry, modelProfile)
+      : registry;
+
   // The protocol can be downgraded to `text` mid-run when a provider that the
   // user configured as `openai` turns out to emit text-embedded tool calls
   // instead of native ones. Prepare both forms up front so the switch is sync.
-  const textDirective = buildTextProtocolDirective(await registry.toJsonSchemas());
+  const textDirective = buildTextProtocolDirective(
+    await effectiveRegistry.toJsonSchemas(),
+  );
   const nativeTools =
     modelProfile.family === "gemini"
-      ? await registry.prepareAiSdkTools(toolCtx, { sanitizeForGemini: true })
-      : registry.toAiSdkTools(toolCtx);
+      ? await effectiveRegistry.prepareAiSdkTools(toolCtx, {
+          sanitizeForGemini: true,
+        })
+      : effectiveRegistry.toAiSdkTools(toolCtx);
   let protocol: ToolProtocol = settings.tool_protocol;
   let fixedSystem =
     protocol === "text"
@@ -959,7 +977,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         const dup = dedup.findDuplicate(call.name, parsedArgs, turn);
         const rawResult = dup.duplicate
           ? { ok: true, output: duplicateResultMarker(call.name, dup.turn) }
-          : await registry.execute(call.name, parsedArgs, toolCtx);
+          : await effectiveRegistry.execute(call.name, parsedArgs, toolCtx);
         if (rawResult.ok) {
           dedup.record(call.name, parsedArgs, turn);
           if (MUTATING_TOOLS.has(call.name)) {
