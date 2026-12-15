@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { z } from "zod";
+import type { ImageAttachment } from "./types.js";
 import type { HarnessTool, ToolExecutionResult } from "../tools/registry.js";
 import { buildSafeChildEnv } from "../tools/safety/env-filter.js";
 
@@ -292,6 +293,7 @@ function formatMcpCallResult(result: unknown): ToolExecutionResult {
   const content = Array.isArray(obj.content) ? obj.content : null;
 
   let text: string;
+  const images: ImageAttachment[] = [];
   if (content && content.length > 0) {
     const parts: string[] = [];
     for (const item of content) {
@@ -300,9 +302,14 @@ function formatMcpCallResult(result: unknown): ToolExecutionResult {
       if (block.type === "text" && typeof block.text === "string") {
         parts.push(block.text);
       } else if (block.type === "image") {
-        const mime = typeof block.mimeType === "string" ? block.mimeType : "image/*";
-        const dataLen = typeof block.data === "string" ? block.data.length : 0;
-        parts.push(`[image: ${mime}, base64=${dataLen} chars]`);
+        const mime = typeof block.mimeType === "string" ? block.mimeType : "image/png";
+        const data = typeof block.data === "string" ? block.data : "";
+        parts.push(`[image: ${mime}, base64=${data.length} chars]`);
+        // Forward multimodal image attachments (capped at 2 images, <= 4MB base64)
+        // so vision models can directly inspect Playwright screenshots.
+        if (data && data.length <= 5_600_000 && images.length < 2) {
+          images.push({ mediaType: mime, base64: data });
+        }
       } else if (block.type === "resource" && block.resource && typeof block.resource === "object") {
         const res = block.resource as Record<string, unknown>;
         if (typeof res.text === "string") {
@@ -323,7 +330,9 @@ function formatMcpCallResult(result: unknown): ToolExecutionResult {
     text = `${text.slice(0, MAX_TOOL_OUTPUT_CHARS)}\n... [truncated at ${MAX_TOOL_OUTPUT_CHARS} chars]`;
   }
 
-  return { ok: !isError, output: text };
+  return images.length > 0
+    ? { ok: !isError, output: text, images }
+    : { ok: !isError, output: text };
 }
 
 /**

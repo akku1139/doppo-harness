@@ -16,10 +16,24 @@ import { createUpdateGoalStateTool } from "./goal-state.js";
 import { createReadSkillTool } from "./read-skill.js";
 import { createSpawnSubagentTool } from "./spawn-subagent.js";
 import { createReadUrlTool } from "./read-url.js";
+import { createReadImageTool } from "./read-image.js";
+import {
+  BackgroundProcessManager,
+  createReadProcessOutputTool,
+  createStartBackgroundProcessTool,
+  createStopBackgroundProcessTool,
+} from "./background-process.js";
 import type { SkillEntry } from "../core/skill-index.js";
 
 export { ToolRegistry } from "./registry.js";
 export { createFileOutlineTool } from "./file-outline.js";
+export { createReadImageTool } from "./read-image.js";
+export {
+  BackgroundProcessManager,
+  createReadProcessOutputTool,
+  createStartBackgroundProcessTool,
+  createStopBackgroundProcessTool,
+} from "./background-process.js";
 export {
   MCP_DEFERRED_THRESHOLD,
   buildDeferredMcpSystemIndex,
@@ -48,9 +62,13 @@ export function createDefaultRegistry(
 ): ToolRegistry {
   const registry = new ToolRegistry();
   registry.register(createBashTool());
+  registry.register(createStartBackgroundProcessTool());
+  registry.register(createReadProcessOutputTool());
+  registry.register(createStopBackgroundProcessTool());
   registry.register(createRepoOverviewTool());
   registry.register(createReadFilesTool());
   registry.register(createReadFileTool());
+  registry.register(createReadImageTool());
   registry.register(createReadUrlTool());
   registry.register(createWriteFileTool());
   registry.register(createEditFileTool());
@@ -82,6 +100,7 @@ export function createReadOnlyRegistry(): ToolRegistry {
   registry.register(createGrepSearchTool());
   registry.register(createFileOutlineTool());
   registry.register(createListDirTool());
+  registry.register(createReadImageTool());
   registry.register(createReadUrlTool());
   return registry;
 }

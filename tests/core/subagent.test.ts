@@ -23,10 +23,12 @@ describe("subagent registry (read-only isolation)", () => {
       .map((t) => t.name)
       .sort();
     expect(names).toEqual([
+      "file_outline",
       "find_files",
       "grep_search",
       "list_dir",
       "read_file",
+      "read_image",
       "read_url",
     ]);
     for (const forbidden of [

@@ -1,0 +1,307 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import crypto from "node:crypto";
+import { z } from "zod";
+import { buildChildEnv, capOutput } from "./bash.js";
+import type { HarnessTool, ToolContext } from "./registry.js";
+import { needsBashApproval } from "./safety/bash-approval.js";
+
+const MAX_CONCURRENT_PROCESSES = 5;
+const MAX_BUFFER_CHARS = 32_000;
+
+interface ManagedProcess {
+  id: string;
+  command: string;
+  pid: number | undefined;
+  child: ChildProcess;
+  output: string;
+  running: boolean;
+  exitCode: number | null;
+  startedAt: number;
+}
+
+function killTree(pid: number | undefined): void {
+  if (!pid) return;
+  if (process.platform === "win32") {
+    try {
+      const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      killer.on("error", () => undefined);
+      killer.unref();
+    } catch {
+      // ignore
+    }
+  } else {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // already exited
+      }
+    }
+  }
+}
+
+/**
+ * Per-run manager for background shell processes (e.g. dev servers, watchers).
+ * Automatically kills every tracked process tree on `stopAll()` so a stopped
+ * or completed run never leaves orphan servers running.
+ */
+export class BackgroundProcessManager {
+  private readonly procs = new Map<string, ManagedProcess>();
+
+  countRunning(): number {
+    let n = 0;
+    for (const p of this.procs.values()) {
+      if (p.running) n += 1;
+    }
+    return n;
+  }
+
+  async start(
+    command: string,
+    ctx: ToolContext,
+    waitMs = 1500,
+  ): Promise<
+    | { ok: true; processId: string; pid: number | undefined; running: boolean; exitCode: number | null; initialOutput: string }
+    | { ok: false; error: string }
+  > {
+    if (ctx.abortSignal.aborted) {
+      return { ok: false, error: "ERROR: background process: aborted by stop signal" };
+    }
+    if (this.countRunning() >= MAX_CONCURRENT_PROCESSES) {
+      return {
+        ok: false,
+        error: `ERROR: too many background processes running (max ${MAX_CONCURRENT_PROCESSES}). Stop one with stop_background_process first.`,
+      };
+    }
+
+    const approvalMode = ctx.bashApprovalMode ?? "never";
+    const approvalCheck = needsBashApproval(approvalMode, command, ctx.rootDir, {
+      extraDirs: ctx.extraDirs ? [...ctx.extraDirs] : undefined,
+      doppoHome: ctx.doppoHome,
+    });
+    if (approvalCheck.required) {
+      if (!ctx.requestBashApproval) {
+        return {
+          ok: false,
+          error: `ERROR: bash approval denied: 承認ハンドラが利用できないためバックグラウンド起動を拒否しました (${approvalCheck.reasons.join(" / ")})`,
+        };
+      }
+      const decision = await ctx.requestBashApproval({
+        command,
+        reasons: approvalCheck.reasons,
+      });
+      if (ctx.abortSignal.aborted) {
+        return { ok: false, error: "ERROR: background process: aborted by stop signal" };
+      }
+      if (!decision.approved) {
+        const detail = decision.timedOut
+          ? "承認待ちがタイムアウトしました"
+          : decision.reason?.trim() || "ユーザーにより拒否されました";
+        return {
+          ok: false,
+          error: `ERROR: bash approval denied: ${detail} (${approvalCheck.reasons.join(" / ")})`,
+        };
+      }
+    }
+
+    const isWindows = process.platform === "win32";
+    const shellCmd = isWindows
+      ? `try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }; $OutputEncoding = [System.Text.Encoding]::UTF8; ${command}`
+      : command;
+    const child = spawn(
+      isWindows ? "powershell" : "sh",
+      isWindows
+        ? ["-NoProfile", "-NoLogo", "-NonInteractive", "-Command", shellCmd]
+        : ["-c", shellCmd],
+      {
+        cwd: ctx.rootDir,
+        windowsHide: true,
+        detached: !isWindows,
+        env: buildChildEnv(process.env, ctx.bashEnvAllowlist),
+      },
+    );
+
+    const id = `bg_${crypto.randomBytes(4).toString("hex")}`;
+    const entry: ManagedProcess = {
+      id,
+      command,
+      pid: child.pid,
+      child,
+      output: "",
+      running: true,
+      exitCode: null,
+      startedAt: Date.now(),
+    };
+    this.procs.set(id, entry);
+
+    const append = (chunk: Buffer) => {
+      const next = entry.output + chunk.toString("utf8");
+      entry.output =
+        next.length > MAX_BUFFER_CHARS ? next.slice(next.length - MAX_BUFFER_CHARS) : next;
+    };
+    child.stdout?.on("data", append);
+    child.stderr?.on("data", append);
+    child.on("error", (err) => {
+      entry.output += `\n[process error: ${err.message}]`;
+      entry.running = false;
+    });
+    child.on("close", (code) => {
+      entry.running = false;
+      entry.exitCode = code;
+    });
+
+    // Wait briefly so fast failures or startup banners (e.g. listening URL) appear immediately.
+    const clampedWait = Math.max(100, Math.min(10_000, waitMs));
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, clampedWait);
+      const onClose = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const onAbort = () => {
+        clearTimeout(timer);
+        this.stop(id);
+        resolve();
+      };
+      child.once("close", onClose);
+      ctx.abortSignal.addEventListener("abort", onAbort, { once: true });
+      timer.unref?.();
+    });
+
+    return {
+      ok: true,
+      processId: id,
+      pid: entry.pid,
+      running: entry.running,
+      exitCode: entry.exitCode,
+      initialOutput: capOutput(entry.output.trim(), 4000).text || "(no output yet)",
+    };
+  }
+
+  readOutput(processId: string, tailChars = 4000): { ok: true; text: string } | { ok: false; error: string } {
+    const entry = this.procs.get(processId);
+    if (!entry) {
+      return { ok: false, error: `ERROR: unknown background process_id: ${processId}` };
+    }
+    const status = entry.running
+      ? `running (pid=${entry.pid ?? "unknown"}, uptime=${Math.round((Date.now() - entry.startedAt) / 1000)}s)`
+      : `exited (code=${entry.exitCode ?? "unknown"})`;
+    const body = entry.output.trim();
+    const capped = body ? capOutput(body, Math.max(200, Math.min(16_000, tailChars))).text : "(no output)";
+    return {
+      ok: true,
+      text: `[${entry.id}] ${status}\n${capped}`,
+    };
+  }
+
+  stop(processId: string): { ok: true; text: string } | { ok: false; error: string } {
+    const entry = this.procs.get(processId);
+    if (!entry) {
+      return { ok: false, error: `ERROR: unknown background process_id: ${processId}` };
+    }
+    if (entry.running) {
+      killTree(entry.pid);
+      try {
+        entry.child.kill();
+      } catch {
+        // ignore
+      }
+      entry.running = false;
+    }
+    return {
+      ok: true,
+      text: `stopped background process ${entry.id} (pid=${entry.pid ?? "unknown"})`,
+    };
+  }
+
+  stopAll(): void {
+    for (const id of Array.from(this.procs.keys())) {
+      this.stop(id);
+    }
+    this.procs.clear();
+  }
+}
+
+const StartBgSchema = z.object({
+  command: z.string().min(1),
+  wait_ms: z.number().int().min(100).max(10_000).optional(),
+});
+
+const ReadBgSchema = z.object({
+  process_id: z.string().min(1),
+  tail_chars: z.number().int().min(200).max(16_000).optional(),
+});
+
+const StopBgSchema = z.object({
+  process_id: z.string().min(1),
+});
+
+export function createStartBackgroundProcessTool(): HarnessTool<z.infer<typeof StartBgSchema>> {
+  return {
+    name: "start_background_process",
+    description:
+      "開発サーバ等の長時間コマンドをバックグラウンドで起動し、process_id と初期出力を返す。確認後は必ず stop_background_process で停止すること。",
+    inputSchema: StartBgSchema,
+    async execute(args, ctx) {
+      if (!ctx.backgroundProcesses) {
+        return {
+          ok: false,
+          output: "ERROR: background process manager is not available in this context.",
+        };
+      }
+      const res = await ctx.backgroundProcesses.start(args.command, ctx, args.wait_ms);
+      if (!res.ok) return { ok: false, output: res.error };
+      return {
+        ok: true,
+        output: [
+          `process_id: ${res.processId} (pid=${res.pid ?? "unknown"}, status=${res.running ? "running" : `exited:${res.exitCode}`})`,
+          "--- initial output ---",
+          res.initialOutput,
+        ].join("\n"),
+      };
+    },
+  };
+}
+
+export function createReadProcessOutputTool(): HarnessTool<z.infer<typeof ReadBgSchema>> {
+  return {
+    name: "read_process_output",
+    description:
+      "start_background_process で起動したバックグラウンドプロセスの稼働状態と最新ログ出力を取得する。",
+    inputSchema: ReadBgSchema,
+    async execute(args, ctx) {
+      if (!ctx.backgroundProcesses) {
+        return {
+          ok: false,
+          output: "ERROR: background process manager is not available in this context.",
+        };
+      }
+      const res = ctx.backgroundProcesses.readOutput(args.process_id, args.tail_chars);
+      return res.ok ? { ok: true, output: res.text } : { ok: false, output: res.error };
+    },
+  };
+}
+
+export function createStopBackgroundProcessTool(): HarnessTool<z.infer<typeof StopBgSchema>> {
+  return {
+    name: "stop_background_process",
+    description:
+      "start_background_process で起動したバックグラウンドプロセスとその子プロセスツリーを停止する。",
+    inputSchema: StopBgSchema,
+    async execute(args, ctx) {
+      if (!ctx.backgroundProcesses) {
+        return {
+          ok: false,
+          output: "ERROR: background process manager is not available in this context.",
+        };
+      }
+      const res = ctx.backgroundProcesses.stop(args.process_id);
+      return res.ok ? { ok: true, output: res.text } : { ok: false, output: res.error };
+    },
+  };
+}

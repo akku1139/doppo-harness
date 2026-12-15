@@ -71,6 +71,80 @@ export function splitMessagesForCompaction(
   };
 }
 
+export interface PruneToolOutputsOptions {
+  /** Number of recent turns to keep completely untouched (default 3). */
+  keepRecentTurns?: number;
+  /** Minimum char length before a tool output is eligible for pruning (default 2000). */
+  minCharsToPrune?: number;
+  /** Preview chars kept at the start of a pruned tool output (default 200). */
+  headChars?: number;
+}
+
+const PRUNED_MARKER_PREFIX = "[pruned tool output:";
+
+/**
+ * Micro-Compaction: replaces bulky older `tool` outputs (and stale image
+ * attachments) with compact placeholders while preserving the most recent
+ * turns verbatim. Reduces context bloat and "lost in the middle" degradation
+ * before a full LLM compaction becomes necessary.
+ */
+export function pruneOldToolOutputs(
+  messages: readonly Msg[],
+  opts: PruneToolOutputsOptions = {},
+): { messages: Msg[]; prunedCount: number; savedChars: number } {
+  const keepRecentTurns = Math.max(1, opts.keepRecentTurns ?? 3);
+  const minCharsToPrune = Math.max(200, opts.minCharsToPrune ?? 2_000);
+  const headChars = Math.max(40, opts.headChars ?? 200);
+
+  const splitIdx = findRecentTurnsSplitIndex(messages, keepRecentTurns);
+  if (splitIdx <= 0) {
+    return { messages: [...messages], prunedCount: 0, savedChars: 0 };
+  }
+
+  let prunedCount = 0;
+  let savedChars = 0;
+  const out: Msg[] = messages.map((m, idx) => {
+    if (idx >= splitIdx) return m;
+
+    if (m.role === "tool") {
+      const hasImages = Boolean(m.images && m.images.length > 0);
+      const isBulky =
+        m.output.length >= minCharsToPrune &&
+        !m.output.startsWith(PRUNED_MARKER_PREFIX);
+      if (!isBulky && !hasImages) return m;
+
+      prunedCount += 1;
+      let nextOutput = m.output;
+      if (isBulky) {
+        const lineCount = m.output.split("\n").length;
+        const preview = Array.from(m.output).slice(0, headChars).join("").trimEnd();
+        const compacted = `${PRUNED_MARKER_PREFIX} ${m.name} (${m.output.length} chars, ${lineCount} lines) — re-read if needed]\n${preview}…`;
+        savedChars += Math.max(0, m.output.length - compacted.length);
+        nextOutput = compacted;
+      }
+      if (hasImages) {
+        savedChars += m.images!.reduce((sum, img) => sum + img.base64.length, 0);
+      }
+      return {
+        role: "tool",
+        id: m.id,
+        name: m.name,
+        output: nextOutput,
+      };
+    }
+
+    if (m.role === "user" && m.images && m.images.length > 0) {
+      prunedCount += 1;
+      savedChars += m.images.reduce((sum, img) => sum + img.base64.length, 0);
+      return { role: "user", content: m.content };
+    }
+
+    return m;
+  });
+
+  return { messages: out, prunedCount, savedChars };
+}
+
 /**
  * Formats older messages + current scratchpad into a pure-text compaction user prompt.
  */

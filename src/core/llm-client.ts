@@ -394,7 +394,21 @@ export function toModelMessages(
         out.push({ role: "system", content: m.content });
         break;
       case "user":
-        out.push({ role: "user", content: m.content });
+        if (m.images && m.images.length > 0) {
+          out.push({
+            role: "user",
+            content: [
+              { type: "text", text: m.content },
+              ...m.images.map((img) => ({
+                type: "image" as const,
+                image: img.base64,
+                mediaType: img.mediaType,
+              })),
+            ],
+          });
+        } else {
+          out.push({ role: "user", content: m.content });
+        }
         break;
       case "assistant": {
         if (isTextMode || m.calls.length === 0) {
@@ -444,10 +458,22 @@ export function toModelMessages(
       }
       case "tool":
         if (isTextMode) {
-          out.push({
-            role: "user",
-            content: `TOOL RESULT (${m.name})\n${m.output}`,
-          });
+          const text = `TOOL RESULT (${m.name})\n${m.output}`;
+          if (m.images && m.images.length > 0) {
+            out.push({
+              role: "user",
+              content: [
+                { type: "text", text },
+                ...m.images.map((img) => ({
+                  type: "image" as const,
+                  image: img.base64,
+                  mediaType: img.mediaType,
+                })),
+              ],
+            });
+          } else {
+            out.push({ role: "user", content: text });
+          }
           break;
         }
         out.push({
@@ -457,7 +483,20 @@ export function toModelMessages(
               type: "tool-result",
               toolCallId: m.id,
               toolName: m.name,
-              output: { type: "text", value: m.output },
+              output:
+                m.images && m.images.length > 0
+                  ? {
+                      type: "content",
+                      value: [
+                        { type: "text", text: m.output },
+                        ...m.images.map((img) => ({
+                          type: "file-data" as const,
+                          data: img.base64,
+                          mediaType: img.mediaType,
+                        })),
+                      ],
+                    }
+                  : { type: "text", value: m.output },
             },
           ],
         });

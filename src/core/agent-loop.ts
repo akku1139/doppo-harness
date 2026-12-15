@@ -11,6 +11,7 @@ import {
   COMPACTION_SYSTEM_PROMPT,
   buildCompactionUserPrompt,
   estimateTokens,
+  pruneOldToolOutputs,
   splitMessagesForCompaction,
   type ContextManager,
 } from "./context-manager.js";
@@ -47,9 +48,11 @@ import {
   getModelProfile,
   resolveEffectiveMaxTokens,
 } from "./model-adapter.js";
+import { BackgroundProcessManager } from "../tools/background-process.js";
 import type {
   FileChangeRecord,
   HarnessEvent,
+  ImageAttachment,
   Msg,
   ToolCall,
   TurnUsage,
@@ -144,6 +147,7 @@ const MUTATING_TOOLS = new Set([
 const PARALLEL_SAFE_TOOLS = new Set([
   "read_file",
   "read_files",
+  "read_image",
   "read_url",
   "find_files",
   "grep_search",
@@ -151,6 +155,7 @@ const PARALLEL_SAFE_TOOLS = new Set([
   "list_dir",
   "repo_overview",
   "read_memory",
+  "read_process_output",
   "search_mcp_tools",
   "spawn_subagent",
 ]);
@@ -320,6 +325,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
   const maxSteps = Math.max(1, settings.max_steps);
   const circuitBreaker = new CircuitBreaker(MAX_CIRCUIT_ERRORS);
   const dedup = new ToolCallDeduplicator({ rootDir });
+  const backgroundProcesses = new BackgroundProcessManager();
 
   const toolCtx = {
     rootDir,
@@ -332,6 +338,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
     requestBashApproval,
     extraDirs: session.extraDirs,
     doppoHome,
+    backgroundProcesses,
   };
 
   // Adapt tool surface per model family on real runs (opt-in via
@@ -395,6 +402,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
   const COMPACTION_COOLDOWN_TURNS = 1;
   const MIN_MESSAGES_BETWEEN_COMPACTIONS = 2;
   let lastCompactionTurn = 0;
+  let lastMicroCompactionTurn = 0;
   let messagesAtLastCompaction = 0;
   let endReason:
     | "completed"
@@ -508,10 +516,29 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
 
       const turnStart = Date.now();
 
-      // Auto-Compaction check before building the prompt
+      // Micro-Compaction (old tool-output pruning) + Auto-Compaction check before building the prompt
       if (settings.auto_compaction) {
-        const estimatedTokens = estimateTokens(session.messages, fixedSystem);
-        const beforeTokens = Math.max(lastTurnInputTokens, estimatedTokens);
+        let estimatedTokens = estimateTokens(session.messages, fixedSystem);
+        let beforeTokens = Math.max(lastTurnInputTokens, estimatedTokens);
+        const microThreshold = Math.floor(
+          settings.compaction_threshold_tokens * 0.65,
+        );
+        if (
+          beforeTokens >= microThreshold &&
+          (lastMicroCompactionTurn === 0 || turn - lastMicroCompactionTurn >= 3)
+        ) {
+          const pruned = pruneOldToolOutputs(session.messages);
+          if (pruned.prunedCount > 0 && pruned.savedChars > 0) {
+            session.messages = pruned.messages;
+            lastMicroCompactionTurn = turn;
+            estimatedTokens = estimateTokens(session.messages, fixedSystem);
+            beforeTokens = estimatedTokens;
+            emit({
+              type: "notice",
+              text: `古いツール出力 ${pruned.prunedCount} 件を軽量化しました（約 ${Math.round(pruned.savedChars / 1000)}k 文字削減）`,
+            });
+          }
+        }
         if (beforeTokens >= settings.compaction_threshold_tokens) {
           const { older } = splitMessagesForCompaction(session.messages, 2);
           // Guard against consecutive re-compaction:
@@ -966,6 +993,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         output: string;
         durationMs: number;
         usage?: TurnUsage;
+        images?: ImageAttachment[];
       };
 
       // Executes one tool (or a deduplicated stand-in) without touching history.
@@ -992,6 +1020,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           output: rawResult.output,
           durationMs: Date.now() - toolStart,
           usage: rawResult.usage,
+          images: rawResult.images,
         };
       };
 
@@ -1074,6 +1103,9 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           session.push({
             role: "user",
             content: `TOOL RESULT (${call.name})\n${truncated.text}`,
+            ...(outcome.images && outcome.images.length > 0
+              ? { images: outcome.images }
+              : {}),
           });
         } else {
           session.push({
@@ -1081,6 +1113,9 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
             id: call.id,
             name: call.name,
             output: truncated.text,
+            ...(outcome.images && outcome.images.length > 0
+              ? { images: outcome.images }
+              : {}),
           });
         }
 
@@ -1274,6 +1309,10 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
       reporter?.error?.(endError);
     }
   } finally {
+    // Always tear down any background processes started during this run so dev
+    // servers / watchers never outlive the turn.
+    backgroundProcesses.stopAll();
+
     // Integrity guard: never leave a trailing assistant(tool_calls) without its
     // results (abort, circuit-breaker trip, or unexpected exception). Closing the
     // block here keeps the next request from being rejected with a 400.

@@ -2,9 +2,10 @@ import { z } from "zod";
 import { asSchema, jsonSchema, tool, type ToolSet } from "ai";
 import type { Session } from "../core/session.js";
 import type { ProjectMemoryStore } from "../core/memory-store.js";
-import type { TurnUsage } from "../core/types.js";
+import type { ImageAttachment, TurnUsage } from "../core/types.js";
 import { sanitizeJsonSchemaForGemini } from "../core/model-adapter.js";
 import type { BashApprovalMode } from "./safety/bash-approval.js";
+import type { BackgroundProcessManager } from "./background-process.js";
 
 export interface BashApprovalRequest {
   command: string;
@@ -38,12 +39,16 @@ export interface ToolContext {
   extraDirs?: readonly string[];
   /** Path to doppo home directory (writes here always require approval). */
   doppoHome?: string;
+  /** Per-run manager for background shell processes (auto-cleaned on run end). */
+  backgroundProcesses?: BackgroundProcessManager;
 }
 
 export interface ToolExecutionResult {
   ok: boolean;
   output: string;
   usage?: TurnUsage;
+  /** Optional multimodal images returned by tools (e.g. read_image, Playwright MCP). */
+  images?: ImageAttachment[];
 }
 
 /**

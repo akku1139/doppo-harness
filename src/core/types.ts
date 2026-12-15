@@ -6,9 +6,16 @@ export interface ToolCall {
   arguments: string;
 }
 
+/** Base64-encoded image attached to a user or tool message for multimodal models. */
+export interface ImageAttachment {
+  mediaType: string;
+  base64: string;
+  label?: string;
+}
+
 export type Msg =
   | { role: "system"; content: string }
-  | { role: "user"; content: string }
+  | { role: "user"; content: string; images?: ImageAttachment[] }
   | {
       role: "assistant";
       content: string | null;
@@ -20,7 +27,13 @@ export type Msg =
        */
       reasoning?: string;
     }
-  | { role: "tool"; id: string; name: string; output: string };
+  | {
+      role: "tool";
+      id: string;
+      name: string;
+      output: string;
+      images?: ImageAttachment[];
+    };
 
 export interface FileChangeRecord {
   path: string;
