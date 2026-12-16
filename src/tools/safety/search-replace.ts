@@ -48,7 +48,13 @@ function replaceByTrimmedLines(
         break;
       }
     }
-    if (ok) matches.push(i);
+    if (ok) {
+      matches.push(i);
+      if (replaceAll) {
+        // Skip past the full matched range so replaceAll never splices overlapping lines.
+        i += searchLines.length - 1;
+      }
+    }
   }
 
   if (matches.length === 0) return { count: 0, updated: null };

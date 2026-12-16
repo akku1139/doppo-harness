@@ -261,11 +261,17 @@ export function applyGoalPatch(
     next.autoContinuesUsed = Math.max(0, Math.floor(patch.autoContinuesUsed));
   }
 
-  // Completion guard: verifying the contract is the agent's duty, but the
-  // system makes the rule impossible to miss right at the transition.
+  // Completion guard: verifying the contract and finishing open tasks are the
+  // agent's duty, so make both rules impossible to miss right at the transition.
   if (next.status === "done" && next.verificationContract.trim()) {
     warnings.push(
       `検証契約「${next.verificationContract.trim()}」の実行根拠を確認しましたか？未実施の場合は status を working に戻し、検証コマンドを実行してください。`,
+    );
+  }
+  const openTasks = next.tasks.filter((t) => t.status === "todo" || t.status === "doing");
+  if (next.status === "done" && openTasks.length > 0) {
+    warnings.push(
+      `未完了タスクが ${openTasks.length} 件残っています（${openTasks.map((t) => t.id).join(", ")}）。完了済みであれば status:"done" に更新してください。`,
     );
   }
 

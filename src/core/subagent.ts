@@ -67,13 +67,21 @@ export interface SubagentRuntime {
   logger: LogWriter;
   reporter?: ConsoleReporter;
   abortSignal: AbortSignal;
+  /** Read-only extra directories registered on the parent session via /add-dir. */
+  extraDirs?: readonly string[];
 }
 
 function lastAssistantText(session: Session): string {
+  const last = session.messages[session.messages.length - 1];
+  if (last && last.role === "assistant" && last.calls.length === 0) {
+    return last.content ? last.content.trim() : "";
+  }
+  // On max_steps, fall back to the most recent assistant message if it carried
+  // partial text, but never mask an empty final completion turn with stale text.
   for (let i = session.messages.length - 1; i >= 0; i--) {
     const m = session.messages[i]!;
-    if (m.role === "assistant" && m.content && m.content.trim()) {
-      return m.content.trim();
+    if (m.role === "assistant") {
+      return m.content ? m.content.trim() : "";
     }
   }
   return "";
@@ -136,6 +144,9 @@ export async function runSubagent(
   runtime.reporter?.subagentStart?.({ id, task: request.task });
 
   const session = new Session();
+  if (runtime.extraDirs && runtime.extraDirs.length > 0) {
+    session.setExtraDirs(runtime.extraDirs);
+  }
   const lines = [`タスク: ${request.task.trim()}`];
   if (request.targetPaths && request.targetPaths.length > 0) {
     lines.push("", "優先的に調査するパス:");

@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
 import { z } from "zod";
 import { buildChildEnv, capOutput } from "./bash.js";
 import type { HarnessTool, ToolContext } from "./registry.js";
@@ -19,18 +20,35 @@ interface ManagedProcess {
   startedAt: number;
 }
 
-function killTree(pid: number | undefined): void {
-  if (!pid) return;
+function killTree(pid: number | undefined, child?: ChildProcess): void {
+  if (!pid) {
+    try {
+      child?.kill();
+    } catch {
+      // ignore
+    }
+    return;
+  }
   if (process.platform === "win32") {
     try {
       const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
         stdio: "ignore",
         windowsHide: true,
       });
-      killer.on("error", () => undefined);
+      killer.on("error", () => {
+        try {
+          child?.kill();
+        } catch {
+          // ignore
+        }
+      });
       killer.unref();
     } catch {
-      // ignore
+      try {
+        child?.kill();
+      } catch {
+        // ignore
+      }
     }
   } else {
     try {
@@ -42,6 +60,11 @@ function killTree(pid: number | undefined): void {
         // already exited
       }
     }
+    try {
+      child?.kill();
+    } catch {
+      // ignore
+    }
   }
 }
 
@@ -52,6 +75,7 @@ function killTree(pid: number | undefined): void {
  */
 export class BackgroundProcessManager {
   private readonly procs = new Map<string, ManagedProcess>();
+  private pendingStarts = 0;
 
   countRunning(): number {
     let n = 0;
@@ -72,115 +96,159 @@ export class BackgroundProcessManager {
     if (ctx.abortSignal.aborted) {
       return { ok: false, error: "ERROR: background process: aborted by stop signal" };
     }
-    if (this.countRunning() >= MAX_CONCURRENT_PROCESSES) {
+    if (this.countRunning() + this.pendingStarts >= MAX_CONCURRENT_PROCESSES) {
       return {
         ok: false,
         error: `ERROR: too many background processes running (max ${MAX_CONCURRENT_PROCESSES}). Stop one with stop_background_process first.`,
       };
     }
 
-    const approvalMode = ctx.bashApprovalMode ?? "never";
-    const approvalCheck = needsBashApproval(approvalMode, command, ctx.rootDir, {
-      extraDirs: ctx.extraDirs ? [...ctx.extraDirs] : undefined,
-      doppoHome: ctx.doppoHome,
-    });
-    if (approvalCheck.required) {
-      if (!ctx.requestBashApproval) {
-        return {
-          ok: false,
-          error: `ERROR: bash approval denied: 承認ハンドラが利用できないためバックグラウンド起動を拒否しました (${approvalCheck.reasons.join(" / ")})`,
-        };
+    // Reserve a slot before any await so concurrent start() calls cannot exceed MAX_CONCURRENT_PROCESSES.
+    this.pendingStarts += 1;
+    let slotReserved = true;
+    const releaseSlot = () => {
+      if (slotReserved) {
+        slotReserved = false;
+        this.pendingStarts = Math.max(0, this.pendingStarts - 1);
       }
-      const decision = await ctx.requestBashApproval({
-        command,
-        reasons: approvalCheck.reasons,
+    };
+
+    try {
+      const approvalMode = ctx.bashApprovalMode ?? "never";
+      const approvalCheck = needsBashApproval(approvalMode, command, ctx.rootDir, {
+        extraDirs: ctx.extraDirs ? [...ctx.extraDirs] : undefined,
+        doppoHome: ctx.doppoHome,
       });
-      if (ctx.abortSignal.aborted) {
+      if (approvalCheck.required) {
+        if (!ctx.requestBashApproval) {
+          return {
+            ok: false,
+            error: `ERROR: bash approval denied: 承認ハンドラが利用できないためバックグラウンド起動を拒否しました (${approvalCheck.reasons.join(" / ")})`,
+          };
+        }
+        const decision = await ctx.requestBashApproval({
+          command,
+          reasons: approvalCheck.reasons,
+        });
+        if (ctx.abortSignal.aborted) {
+          return { ok: false, error: "ERROR: background process: aborted by stop signal" };
+        }
+        if (!decision.approved) {
+          const detail = decision.timedOut
+            ? "承認待ちがタイムアウトしました"
+            : decision.reason?.trim() || "ユーザーにより拒否されました";
+          return {
+            ok: false,
+            error: `ERROR: bash approval denied: ${detail} (${approvalCheck.reasons.join(" / ")})`,
+          };
+        }
+      }
+
+      const isWindows = process.platform === "win32";
+      const shellCmd = isWindows
+        ? `try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }; $OutputEncoding = [System.Text.Encoding]::UTF8; ${command}`
+        : command;
+      const child = spawn(
+        isWindows ? "powershell" : "sh",
+        isWindows
+          ? ["-NoProfile", "-NoLogo", "-NonInteractive", "-Command", shellCmd]
+          : ["-c", shellCmd],
+        {
+          cwd: ctx.rootDir,
+          windowsHide: true,
+          detached: !isWindows,
+          env: buildChildEnv(process.env, ctx.bashEnvAllowlist),
+        },
+      );
+
+      const id = `bg_${crypto.randomBytes(4).toString("hex")}`;
+      const entry: ManagedProcess = {
+        id,
+        command,
+        pid: child.pid,
+        child,
+        output: "",
+        running: true,
+        exitCode: null,
+        startedAt: Date.now(),
+      };
+      this.procs.set(id, entry);
+      releaseSlot();
+
+      const stdoutDecoder = new StringDecoder("utf8");
+      const stderrDecoder = new StringDecoder("utf8");
+      const appendText = (text: string) => {
+        if (!text) return;
+        const next = entry.output + text;
+        entry.output =
+          next.length > MAX_BUFFER_CHARS ? next.slice(next.length - MAX_BUFFER_CHARS) : next;
+      };
+      child.stdout?.on("data", (chunk: Buffer) => appendText(stdoutDecoder.write(chunk)));
+      child.stderr?.on("data", (chunk: Buffer) => appendText(stderrDecoder.write(chunk)));
+      let spawnError: string | null = null;
+      child.on("error", (err) => {
+        spawnError = err.message;
+        appendText(`\n[process error: ${err.message}]`);
+        entry.running = false;
+      });
+      child.on("close", (code) => {
+        appendText(stdoutDecoder.end());
+        appendText(stderrDecoder.end());
+        entry.running = false;
+        entry.exitCode = code;
+      });
+
+      // Wait briefly so fast failures or startup banners (e.g. listening URL) appear immediately.
+      const clampedWait = Math.max(100, Math.min(10_000, waitMs));
+      let abortedDuringWait = false;
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          child.off("close", onClose);
+          child.off("error", onError);
+          ctx.abortSignal.removeEventListener("abort", onAbort);
+          resolve();
+        };
+        const onClose = () => done();
+        const onError = () => done();
+        const onAbort = () => {
+          abortedDuringWait = true;
+          this.stop(id);
+          done();
+        };
+        const timer = setTimeout(done, clampedWait);
+        timer.unref?.();
+        if (ctx.abortSignal.aborted) {
+          onAbort();
+          return;
+        }
+        child.once("close", onClose);
+        child.once("error", onError);
+        ctx.abortSignal.addEventListener("abort", onAbort, { once: true });
+      });
+
+      if (abortedDuringWait || ctx.abortSignal.aborted) {
+        this.stop(id);
         return { ok: false, error: "ERROR: background process: aborted by stop signal" };
       }
-      if (!decision.approved) {
-        const detail = decision.timedOut
-          ? "承認待ちがタイムアウトしました"
-          : decision.reason?.trim() || "ユーザーにより拒否されました";
-        return {
-          ok: false,
-          error: `ERROR: bash approval denied: ${detail} (${approvalCheck.reasons.join(" / ")})`,
-        };
+      if (spawnError) {
+        return { ok: false, error: `ERROR: background process: ${spawnError}` };
       }
+
+      return {
+        ok: true,
+        processId: id,
+        pid: entry.pid,
+        running: entry.running,
+        exitCode: entry.exitCode,
+        initialOutput: capOutput(entry.output.trim(), 4000).text || "(no output yet)",
+      };
+    } finally {
+      releaseSlot();
     }
-
-    const isWindows = process.platform === "win32";
-    const shellCmd = isWindows
-      ? `try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }; $OutputEncoding = [System.Text.Encoding]::UTF8; ${command}`
-      : command;
-    const child = spawn(
-      isWindows ? "powershell" : "sh",
-      isWindows
-        ? ["-NoProfile", "-NoLogo", "-NonInteractive", "-Command", shellCmd]
-        : ["-c", shellCmd],
-      {
-        cwd: ctx.rootDir,
-        windowsHide: true,
-        detached: !isWindows,
-        env: buildChildEnv(process.env, ctx.bashEnvAllowlist),
-      },
-    );
-
-    const id = `bg_${crypto.randomBytes(4).toString("hex")}`;
-    const entry: ManagedProcess = {
-      id,
-      command,
-      pid: child.pid,
-      child,
-      output: "",
-      running: true,
-      exitCode: null,
-      startedAt: Date.now(),
-    };
-    this.procs.set(id, entry);
-
-    const append = (chunk: Buffer) => {
-      const next = entry.output + chunk.toString("utf8");
-      entry.output =
-        next.length > MAX_BUFFER_CHARS ? next.slice(next.length - MAX_BUFFER_CHARS) : next;
-    };
-    child.stdout?.on("data", append);
-    child.stderr?.on("data", append);
-    child.on("error", (err) => {
-      entry.output += `\n[process error: ${err.message}]`;
-      entry.running = false;
-    });
-    child.on("close", (code) => {
-      entry.running = false;
-      entry.exitCode = code;
-    });
-
-    // Wait briefly so fast failures or startup banners (e.g. listening URL) appear immediately.
-    const clampedWait = Math.max(100, Math.min(10_000, waitMs));
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, clampedWait);
-      const onClose = () => {
-        clearTimeout(timer);
-        resolve();
-      };
-      const onAbort = () => {
-        clearTimeout(timer);
-        this.stop(id);
-        resolve();
-      };
-      child.once("close", onClose);
-      ctx.abortSignal.addEventListener("abort", onAbort, { once: true });
-      timer.unref?.();
-    });
-
-    return {
-      ok: true,
-      processId: id,
-      pid: entry.pid,
-      running: entry.running,
-      exitCode: entry.exitCode,
-      initialOutput: capOutput(entry.output.trim(), 4000).text || "(no output yet)",
-    };
   }
 
   readOutput(processId: string, tailChars = 4000): { ok: true; text: string } | { ok: false; error: string } {
@@ -205,12 +273,7 @@ export class BackgroundProcessManager {
       return { ok: false, error: `ERROR: unknown background process_id: ${processId}` };
     }
     if (entry.running) {
-      killTree(entry.pid);
-      try {
-        entry.child.kill();
-      } catch {
-        // ignore
-      }
+      killTree(entry.pid, entry.child);
       entry.running = false;
     }
     return {

@@ -24,30 +24,72 @@ export function isWithinRoot(rootDir: string, target: string): boolean {
   return rel !== ".." && !rel.startsWith(`..${path.sep}`);
 }
 
+const MAX_SYMLINK_HOPS = 32;
+
 /**
- * Returns the real path of `targetPath`, or of its nearest existing ancestor
- * when it does not exist yet. This lets us detect a symlink/junction anywhere
- * along the path without requiring the leaf to be present.
+ * Resolves `targetPath` to its true filesystem location while following every
+ * symlink/junction along the path — including dangling leaf symlinks whose
+ * target does not exist yet (which `fs.realpathSync` fails on with ENOENT).
+ * Throws on symlink loops so they cannot bypass workspace containment.
  */
-function nearestRealPath(targetPath: string): string {
-  let current = path.resolve(targetPath);
-  while (true) {
+function resolveRealPathThroughLinks(
+  targetPath: string,
+  remainingHops = MAX_SYMLINK_HOPS,
+): string {
+  const abs = path.resolve(targetPath);
+  const parsed = path.parse(abs);
+  const relFromRoot = abs.slice(parsed.root.length);
+  const segments = relFromRoot.split(/[\\/]+/).filter((s) => s.length > 0);
+
+  let current = parsed.root;
+  try {
+    current = fs.realpathSync(current);
+  } catch {
+    // Keep parsed.root if realpath is unavailable on the root itself.
+  }
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
+    const candidate = path.join(current, seg);
+    let stat: fs.Stats;
     try {
-      return fs.realpathSync(current);
+      stat = fs.lstatSync(candidate);
     } catch {
-      const parent = path.dirname(current);
-      if (parent === current) return current;
-      current = parent;
+      // `candidate` does not exist yet, so nothing below it can be a symlink.
+      return path.join(current, ...segments.slice(i));
+    }
+    if (stat.isSymbolicLink()) {
+      if (remainingHops <= 0) {
+        throw new Error(
+          `path traversal blocked: too many symbolic links while resolving ${targetPath}`,
+        );
+      }
+      const linkTarget = fs.readlinkSync(candidate);
+      const nextBase = path.isAbsolute(linkTarget)
+        ? linkTarget
+        : path.resolve(current, linkTarget);
+      const nextPath =
+        i + 1 < segments.length
+          ? path.join(nextBase, ...segments.slice(i + 1))
+          : nextBase;
+      return resolveRealPathThroughLinks(nextPath, remainingHops - 1);
+    }
+    try {
+      current = fs.realpathSync(candidate);
+    } catch {
+      current = candidate;
     }
   }
+
+  return current;
 }
 
 /**
  * Resolves `targetPath` against `rootDir` and refuses any path that escapes the
  * active workspace root, including escapes reached through a symlink or
- * junction. Relative paths resolve under the root; absolute paths are allowed
- * only when they stay inside it. Throws on traversal so the tool registry
- * surfaces a clear `ERROR:` to the model.
+ * junction (even a dangling leaf symlink). Relative paths resolve under the
+ * root; absolute paths are allowed only when they stay inside it. Throws on
+ * traversal so the tool registry surfaces a clear `ERROR:` to the model.
  */
 export function resolveSafePath(rootDir: string, targetPath: string): string {
   const trimmed = targetPath.trim();
@@ -63,13 +105,8 @@ export function resolveSafePath(rootDir: string, targetPath: string): string {
   // Re-validate against the real filesystem path. `rootDir` may itself be a
   // symlink (e.g. /tmp on macOS), so resolve its real path first, then confirm
   // the resolved target's real location stays inside it.
-  let realRoot: string;
-  try {
-    realRoot = fs.realpathSync(rootDir);
-  } catch {
-    realRoot = path.resolve(rootDir);
-  }
-  const realTarget = nearestRealPath(resolved);
+  const realRoot = resolveRealPathThroughLinks(rootDir);
+  const realTarget = resolveRealPathThroughLinks(resolved);
   if (!isWithinRoot(realRoot, realTarget)) {
     throw new Error(
       `path traversal blocked: ${resolved} resolves outside the workspace root ${path.resolve(rootDir)}`,

@@ -143,9 +143,12 @@ export function createFindFilesTool(): HarnessTool<FindFilesInput> {
       if (baseStat?.isFile()) {
         // A single file path: match it directly instead of letting readdir
         // fail with ENOTDIR and silently return "(no matches)".
+        const matchingExtra = (ctx.session.extraDirs ?? []).find((dir) =>
+          isWithinRoot(dir, baseDir),
+        );
         const relBase = isWithinRoot(ctx.rootDir, baseDir)
           ? ctx.rootDir
-          : path.dirname(baseDir);
+          : matchingExtra ?? path.dirname(baseDir);
         consider(path.relative(relBase, baseDir).split(path.sep).join("/"));
       } else {
         // Root-relative paths inside the workspace (stable); base-relative for

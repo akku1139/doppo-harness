@@ -2,6 +2,7 @@ import type { Settings } from "../config/settings.js";
 import type { ConsoleReporter } from "../observability/console-logger.js";
 import type { LogWriter } from "../observability/jsonl-logger.js";
 import { createAuditorRegistry } from "../tools/index.js";
+import type { RequestBashApprovalFn } from "../tools/registry.js";
 import { runAgentLoop } from "./agent-loop.js";
 import { ContextManager } from "./context-manager.js";
 import type { LlmClient } from "./llm-client.js";
@@ -46,6 +47,9 @@ export interface AuditorRuntime {
   logger: LogWriter;
   reporter?: ConsoleReporter;
   abortSignal: AbortSignal;
+  requestBashApproval?: RequestBashApprovalFn;
+  doppoHome?: string;
+  extraDirs?: readonly string[];
 }
 
 /**
@@ -87,14 +91,18 @@ function buildAuditorPrompt(req: AuditRequest): string {
   return lines.join("\n");
 }
 
-function lastAssistantText(session: Session): string {
-  for (let i = session.messages.length - 1; i >= 0; i--) {
-    const m = session.messages[i]!;
-    if (m.role === "assistant" && m.content && m.content.trim()) {
-      return m.content.trim();
-    }
+/**
+ * Returns the auditor's final verdict text only from the terminal non-tool-call
+ * assistant message. Scanning backwards into earlier tool-calling narration
+ * could mistakenly pick up a quoted `VERDICT: PASS` when the final turn was
+ * empty.
+ */
+function finalAssistantText(session: Session): string {
+  const last = session.messages[session.messages.length - 1];
+  if (!last || last.role !== "assistant" || last.calls.length > 0) {
+    return "";
   }
-  return "";
+  return last.content ? last.content.trim() : "";
 }
 
 function capSummary(text: string): string {
@@ -112,6 +120,9 @@ export async function runAuditor(
   req: AuditRequest,
 ): Promise<AuditResult> {
   const session = new Session();
+  if (runtime.extraDirs && runtime.extraDirs.length > 0) {
+    session.setExtraDirs(runtime.extraDirs);
+  }
   session.push({ role: "user", content: buildAuditorPrompt(req) });
 
   const auditorSettings: Settings = {
@@ -121,6 +132,10 @@ export async function runAuditor(
     auto_compaction: false,
   };
 
+  const auditorLogger = runtime.logger.forSubagent
+    ? runtime.logger.forSubagent("auditor")
+    : runtime.logger;
+
   try {
     const outcome = await runAgentLoop({
       session,
@@ -129,13 +144,15 @@ export async function runAuditor(
       llmClient: runtime.llmClient,
       registry: createAuditorRegistry(),
       contextManager: new ContextManager(),
-      logger: runtime.logger,
+      logger: auditorLogger,
       emit: () => undefined,
       abortSignal: runtime.abortSignal,
       consoleReporter: runtime.reporter,
+      requestBashApproval: runtime.requestBashApproval,
+      doppoHome: runtime.doppoHome,
     });
 
-    const rawText = lastAssistantText(session);
+    const rawText = finalAssistantText(session);
     if (outcome.endReason !== "completed" || !rawText) {
       return {
         passed: false,

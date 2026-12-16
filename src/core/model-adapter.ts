@@ -185,11 +185,55 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function deepCloneData(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((item) => deepCloneData(item));
+  if (!isPlainObject(value)) return value;
+  const copy: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value)) {
+    copy[k] = deepCloneData(v);
+  }
+  return copy;
+}
+
+const DATA_ONLY_SCHEMA_KEYS = new Set([
+  "default",
+  "const",
+  "enum",
+  "examples",
+]);
+
+const SUBSCHEMA_MAP_KEYS = new Set([
+  "properties",
+  "patternProperties",
+  "$defs",
+  "definitions",
+]);
+
+const SUBSCHEMA_ARRAY_KEYS = new Set([
+  "anyOf",
+  "oneOf",
+  "allOf",
+  "prefixItems",
+]);
+
+const SUBSCHEMA_SINGLE_KEYS = new Set([
+  "items",
+  "additionalProperties",
+  "not",
+  "if",
+  "then",
+  "else",
+  "contains",
+  "propertyNames",
+]);
+
 /**
  * Rewrites a JSON Schema into the subset Gemini's function-calling API accepts.
  * Deep-clones the input, then removes `$schema`, drops boolean
- * `additionalProperties`, normalizes nullable array types into
- * `{ type, nullable: true }`, and expands single-branch `anyOf` / `oneOf`.
+ * `additionalProperties`, normalizes nullable and multi-type array `type`
+ * values, and expands single-branch `anyOf` / `oneOf`, while preserving literal
+ * data values (`default`, `const`, `enum`, `examples`) and property names inside
+ * `properties`.
  */
 export function sanitizeJsonSchemaForGemini(schema: unknown): unknown {
   if (Array.isArray(schema)) {
@@ -203,7 +247,27 @@ export function sanitizeJsonSchemaForGemini(schema: unknown): unknown {
   for (const [key, value] of Object.entries(schema)) {
     if (key === "$schema") continue;
     if (key === "additionalProperties" && typeof value === "boolean") continue;
-    out[key] = sanitizeJsonSchemaForGemini(value);
+    if (DATA_ONLY_SCHEMA_KEYS.has(key)) {
+      out[key] = deepCloneData(value);
+      continue;
+    }
+    if (SUBSCHEMA_MAP_KEYS.has(key) && isPlainObject(value)) {
+      const mapped: Record<string, unknown> = {};
+      for (const [propName, propSchema] of Object.entries(value)) {
+        mapped[propName] = sanitizeJsonSchemaForGemini(propSchema);
+      }
+      out[key] = mapped;
+      continue;
+    }
+    if (SUBSCHEMA_ARRAY_KEYS.has(key) && Array.isArray(value)) {
+      out[key] = value.map((branch) => sanitizeJsonSchemaForGemini(branch));
+      continue;
+    }
+    if (SUBSCHEMA_SINGLE_KEYS.has(key)) {
+      out[key] = sanitizeJsonSchemaForGemini(value);
+      continue;
+    }
+    out[key] = deepCloneData(value);
   }
 
   if (Array.isArray(out.type)) {
@@ -211,6 +275,10 @@ export function sanitizeJsonSchemaForGemini(schema: unknown): unknown {
     const hadNull = nonNull.length !== out.type.length;
     if (nonNull.length === 1) {
       out.type = nonNull[0];
+      if (hadNull) out.nullable = true;
+    } else if (nonNull.length > 1) {
+      delete out.type;
+      out.anyOf = nonNull.map((t) => ({ type: t }));
       if (hadNull) out.nullable = true;
     } else if (nonNull.length === 0 && out.type.length === 1) {
       out.type = out.type[0];

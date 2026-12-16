@@ -55,6 +55,57 @@ function isPrivateIpv4(ip: string): boolean {
 }
 
 /**
+ * Parses a valid IPv6 address (with optional `::` compression and/or embedded
+ * trailing IPv4 dotted-quad) into 8 numeric 16-bit hextets so range checks are
+ * immune to expanded/non-canonical representations like `0:0:0:0:0:0:0:1` or
+ * `0064:ff9b::127.0.0.1`.
+ */
+function parseIpv6Hextets(raw: string): number[] | null {
+  const clean = raw.split("%")[0] ?? raw;
+  const doubleColonParts = clean.split("::");
+  if (doubleColonParts.length > 2) return null;
+
+  const parseSide = (side: string): number[] | null => {
+    if (!side) return [];
+    const tokens = side.split(":");
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i]!;
+      if (tok.includes(".")) {
+        // Embedded IPv4 must be the final token.
+        if (i !== tokens.length - 1) return null;
+        const v4 = tok.split(".").map((p) => Number(p));
+        if (v4.length !== 4 || v4.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+          return null;
+        }
+        out.push(((v4[0]! << 8) | v4[1]!) & 0xffff);
+        out.push(((v4[2]! << 8) | v4[3]!) & 0xffff);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(tok)) return null;
+        out.push(parseInt(tok, 16));
+      }
+    }
+    return out;
+  };
+
+  if (doubleColonParts.length === 1) {
+    const parts = parseSide(doubleColonParts[0]!);
+    return parts && parts.length === 8 ? parts : null;
+  }
+
+  const left = parseSide(doubleColonParts[0]!);
+  const right = parseSide(doubleColonParts[1]!);
+  if (!left || !right) return null;
+  const missing = 8 - left.length - right.length;
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function hextetsToIpv4(hi: number, lo: number): string {
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
+/**
  * Returns true if `ip` is a loopback, private, link-local, multicast, or
  * reserved address that must not be fetched by `read_url` (SSRF defense).
  */
@@ -63,36 +114,50 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
   const version = net.isIP(ip);
   if (version === 4) return isPrivateIpv4(ip);
   if (version === 6) {
-    // Strip zone index if present (e.g. fe80::1%eth0)
-    const clean = ip.split("%")[0] ?? ip;
-    if (clean === "::" || clean === "::1") return true;
-    // NAT64 well-known / local-use prefixes (64:ff9b::/96, 64:ff9b:1::/48)
-    if (/^64:ff9b(?::1)?:/.test(clean)) return true;
-    // IPv4-mapped IPv6 (::ffff:a.b.c.d or ::ffff:xxxx:yyyy)
-    const mappedV4 = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(clean);
-    if (mappedV4) return isPrivateIpv4(mappedV4[1]!);
-    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(clean);
-    if (mappedHex) {
-      const hi = parseInt(mappedHex[1]!, 16);
-      const lo = parseInt(mappedHex[2]!, 16);
-      return isPrivateIpv4(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
+    const h = parseIpv6Hextets(ip);
+    if (!h) return true;
+    const [h0, h1, h2, h3, h4, h5, h6, h7] = h as [
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+      number,
+    ];
+    // ::/128 (unspecified) and ::1/128 (loopback) and deprecated ::/96 (IPv4-compat)
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) {
+      return true;
     }
-    // Deprecated IPv4-compatible IPv6 (::a.b.c.d or ::xxxx:yyyy or ::xxxx)
-    const compatV4 = /^::(\d+\.\d+\.\d+\.\d+)$/.exec(clean);
-    if (compatV4) return isPrivateIpv4(compatV4[1]!);
-    const compatHex = /^::([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(clean);
-    if (compatHex) {
-      const hi = parseInt(compatHex[1]!, 16);
-      const lo = parseInt(compatHex[2]!, 16);
-      return isPrivateIpv4(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
+    // ::ffff:0:0/96 (IPv4-mapped)
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff) {
+      return isPrivateIpv4(hextetsToIpv4(h6, h7));
     }
-    if (/^::[0-9a-f]{1,4}$/.test(clean)) return true;
-    const firstHextet = parseInt((clean.split(":")[0] || "0"), 16);
-    if (!Number.isNaN(firstHextet)) {
-      if ((firstHextet & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
-      if ((firstHextet & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-      if ((firstHextet & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+    // ::ffff:0:0:0/96 (IPv4-translated RFC 2765)
+    if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0xffff && h5 === 0) {
+      return isPrivateIpv4(hextetsToIpv4(h6, h7));
     }
+    // 64:ff9b::/96 and 64:ff9b:1::/48 (NAT64)
+    if (h0 === 0x0064 && h1 === 0xff9b) {
+      if ((h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) || h2 === 0x0001) {
+        return true;
+      }
+    }
+    // 100::/64 (discard-only prefix)
+    if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) return true;
+    // 2001:db8::/32 (documentation)
+    if (h0 === 0x2001 && h1 === 0x0db8) return true;
+    // 2002::/16 (6to4 embedding an IPv4 address in h1..h2)
+    if (h0 === 0x2002) return isPrivateIpv4(hextetsToIpv4(h1, h2));
+    // fc00::/7 (ULA)
+    if ((h0 & 0xfe00) === 0xfc00) return true;
+    // fe80::/10 (link-local)
+    if ((h0 & 0xffc0) === 0xfe80) return true;
+    // fec0::/10 (deprecated site-local)
+    if ((h0 & 0xffc0) === 0xfec0) return true;
+    // ff00::/8 (multicast)
+    if ((h0 & 0xff00) === 0xff00) return true;
     return false;
   }
   return true;
@@ -104,9 +169,35 @@ interface VerifiedTarget {
   pinnedFamily: 4 | 6;
 }
 
+function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    return Promise.reject(new Error("aborted"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      void promise.catch(() => undefined);
+      reject(new Error("aborted"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 async function assertSafeUrl(
   rawUrl: string,
   lookupImpl: (hostname: string) => Promise<Array<{ address: string }>>,
+  signal?: AbortSignal,
 ): Promise<VerifiedTarget> {
   let parsed: URL;
   try {
@@ -117,7 +208,11 @@ async function assertSafeUrl(
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(`unsupported URL protocol: ${parsed.protocol}`);
   }
-  const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  // Strip brackets and trailing DNS root dots (e.g. `localhost.` -> `localhost`).
+  const host = parsed.hostname
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "")
+    .toLowerCase();
   if (!host) {
     throw new Error("URL hostname is empty");
   }
@@ -139,7 +234,7 @@ async function assertSafeUrl(
 
   let addresses: Array<{ address: string }>;
   try {
-    addresses = await lookupImpl(host);
+    addresses = await raceWithSignal(lookupImpl(host), signal);
   } catch (err) {
     throw new Error(
       `DNS lookup failed for "${host}": ${err instanceof Error ? err.message : String(err)}`,
@@ -213,23 +308,44 @@ function pinnedHttpGet(
             resHeaders.set(k, v);
           }
         }
-        const encoding = (res.headers["content-encoding"] ?? "").toLowerCase().trim();
-        let bodyStream: NodeJS.ReadableStream = res;
-        if (encoding === "gzip") {
-          bodyStream = res.pipe(zlib.createGunzip());
-        } else if (encoding === "deflate") {
-          bodyStream = res.pipe(zlib.createInflate());
-        } else if (encoding === "br") {
-          bodyStream = res.pipe(zlib.createBrotliDecompress());
-        }
         const status = res.statusCode ?? 0;
         const noBodyStatus = status === 204 || status === 304 || (status >= 300 && status < 400);
-        const webStream = noBodyStatus
-          ? null
-          : (Readable.toWeb(bodyStream as Readable) as unknown as ReadableStream<Uint8Array>);
         if (noBodyStatus) {
+          // Never construct or pipe into a zlib decompressor for no-body or
+          // redirect responses: malformed compressed bodies would emit an
+          // unhandled `error` event and crash the Node process.
+          res.on("error", () => undefined);
           res.resume();
+          resolve(
+            new Response(null, {
+              status,
+              statusText: res.statusMessage ?? "",
+              headers: resHeaders,
+            }),
+          );
+          return;
         }
+
+        const encoding = (res.headers["content-encoding"] ?? "").toLowerCase().trim();
+        let bodyStream: Readable = res;
+        if (encoding === "gzip" || encoding === "deflate" || encoding === "br") {
+          const decompressor =
+            encoding === "gzip"
+              ? zlib.createGunzip()
+              : encoding === "deflate"
+                ? zlib.createInflate()
+                : zlib.createBrotliDecompress();
+          res.on("error", (err) => decompressor.destroy(err));
+          res.pipe(decompressor);
+          bodyStream = decompressor;
+        }
+        // Destroy the underlying request if the consumer cancels early (e.g. maxBytes).
+        bodyStream.on("close", () => {
+          if (!res.complete) {
+            req.destroy();
+          }
+        });
+        const webStream = Readable.toWeb(bodyStream) as unknown as ReadableStream<Uint8Array>;
         resolve(
           new Response(webStream, {
             status,
@@ -454,7 +570,7 @@ export function createReadUrlTool(deps: ReadUrlDeps = {}): HarnessTool<ReadUrlIn
       const timer = setTimeout(() => ac.abort(), timeoutMs);
 
       try {
-        let target = await assertSafeUrl(args.url, lookupImpl);
+        let target = await assertSafeUrl(args.url, lookupImpl, ac.signal);
         let response: Response | null = null;
         const requestHeaders = {
           "User-Agent": "doppo-harness/0.6 (read_url)",
@@ -487,7 +603,7 @@ export function createReadUrlTool(deps: ReadUrlDeps = {}): HarnessTool<ReadUrlIn
               };
             }
             const nextUrl = new URL(loc, target.url);
-            target = await assertSafeUrl(nextUrl.toString(), lookupImpl);
+            target = await assertSafeUrl(nextUrl.toString(), lookupImpl, ac.signal);
             continue;
           }
 

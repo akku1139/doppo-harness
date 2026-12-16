@@ -49,13 +49,15 @@ import {
   resolveEffectiveMaxTokens,
 } from "./model-adapter.js";
 import { BackgroundProcessManager } from "../tools/background-process.js";
-import type {
-  FileChangeRecord,
-  HarnessEvent,
-  ImageAttachment,
-  Msg,
-  ToolCall,
-  TurnUsage,
+import {
+  finiteNonNegativeInt,
+  sanitizeTurnUsage,
+  type FileChangeRecord,
+  type HarnessEvent,
+  type ImageAttachment,
+  type Msg,
+  type ToolCall,
+  type TurnUsage,
 } from "./types.js";
 
 export interface RunAgentLoopParams {
@@ -132,13 +134,6 @@ const MAX_CIRCUIT_ERRORS = 3;
 /** Upper bound on persisted per-turn reasoning text (memory guard). */
 const MAX_STORED_REASONING_CHARS = 16_000;
 
-const MUTATING_TOOLS = new Set([
-  "bash",
-  "edit_file",
-  "write_file",
-  "apply_patch",
-]);
-
 /**
  * Read-only tools whose executions are independent, so a model turn that emits
  * several of them can run them concurrently. Mutating/execution tools stay
@@ -155,23 +150,41 @@ const PARALLEL_SAFE_TOOLS = new Set([
   "list_dir",
   "repo_overview",
   "read_memory",
+  "read_skill",
   "read_process_output",
   "search_mcp_tools",
   "spawn_subagent",
 ]);
 
+/**
+ * Built-in tools that mutate only session/memory metadata rather than workspace
+ * files, so they neither invalidate file-read dedup caches nor trigger the
+ * workspace Verification Auditor on their own.
+ */
+const SESSION_META_TOOLS = new Set([
+  "update_scratchpad",
+  "update_goal_state",
+  "write_memory",
+]);
+
+/**
+ * Any tool that is neither a known read-only tool nor a session-meta tool
+ * (including bash, file writers, background process tools, and MCP tools) may
+ * mutate workspace or external state.
+ */
+function isWorkspaceMutatingTool(toolName: string): boolean {
+  return !PARALLEL_SAFE_TOOLS.has(toolName) && !SESSION_META_TOOLS.has(toolName);
+}
+
 function addUsage(acc: TurnUsage, delta: TurnUsage): TurnUsage {
-  // Custom/older clients may omit fields; treat a missing value as zero rather
-  // than letting `undefined` poison every later sum into NaN.
-  const inputTokens = delta.inputTokens ?? 0;
-  const outputTokens = delta.outputTokens ?? 0;
-  const totalTokens = delta.totalTokens ?? inputTokens + outputTokens;
+  const safeAcc = sanitizeTurnUsage(acc);
+  const safeDelta = sanitizeTurnUsage(delta);
   return {
-    inputTokens: acc.inputTokens + inputTokens,
-    outputTokens: acc.outputTokens + outputTokens,
-    totalTokens: acc.totalTokens + totalTokens,
+    inputTokens: safeAcc.inputTokens + safeDelta.inputTokens,
+    outputTokens: safeAcc.outputTokens + safeDelta.outputTokens,
+    totalTokens: safeAcc.totalTokens + safeDelta.totalTokens,
     cachedInputTokens:
-      (acc.cachedInputTokens ?? 0) + (delta.cachedInputTokens ?? 0),
+      (safeAcc.cachedInputTokens ?? 0) + (safeDelta.cachedInputTokens ?? 0),
   };
 }
 
@@ -486,16 +499,16 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
     });
   };
 
-  await logger.write({
-    type: "session_start",
-    timestamp: new Date().toISOString(),
-    model: settings.model,
-    endpointUrl: settings.endpoint_url,
-    toolProtocol: settings.tool_protocol,
-    maxSteps,
-  });
-
   try {
+    await logger.write({
+      type: "session_start",
+      timestamp: new Date().toISOString(),
+      model: settings.model,
+      endpointUrl: settings.endpoint_url,
+      toolProtocol: settings.tool_protocol,
+      maxSteps,
+    });
+
     for (let turn = 1; turn <= maxSteps; turn++) {
       if (abortSignal.aborted) {
         endReason = "stopped";
@@ -527,12 +540,21 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           beforeTokens >= microThreshold &&
           (lastMicroCompactionTurn === 0 || turn - lastMicroCompactionTurn >= 3)
         ) {
+          const prevEstimatedTokens = estimatedTokens;
           const pruned = pruneOldToolOutputs(session.messages);
           if (pruned.prunedCount > 0 && pruned.savedChars > 0) {
             session.messages = pruned.messages;
             lastMicroCompactionTurn = turn;
             estimatedTokens = estimateTokens(session.messages, fixedSystem);
-            beforeTokens = estimatedTokens;
+            const savedTokensEstimate = Math.max(
+              0,
+              prevEstimatedTokens - estimatedTokens,
+            );
+            lastTurnInputTokens = Math.max(
+              0,
+              lastTurnInputTokens - savedTokensEstimate,
+            );
+            beforeTokens = Math.max(lastTurnInputTokens, estimatedTokens);
             emit({
               type: "notice",
               text: `古いツール出力 ${pruned.prunedCount} 件を軽量化しました（約 ${Math.round(pruned.savedChars / 1000)}k 文字削減）`,
@@ -745,19 +767,20 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         }
       }
 
-      runUsage = addUsage(runUsage, turnResult.usage);
-      lastTurnInputTokens = turnResult.usage.inputTokens ?? 0;
-      const cumulativeUsage = session.addUsage(turnResult.usage);
+      const sanitizedUsage = sanitizeTurnUsage(turnResult.usage);
+      runUsage = addUsage(runUsage, sanitizedUsage);
+      lastTurnInputTokens = finiteNonNegativeInt(sanitizedUsage.inputTokens);
+      const cumulativeUsage = session.addUsage(sanitizedUsage);
       emit({
         type: "turn-status",
         turn,
         maxSteps,
-        usage: turnResult.usage,
+        usage: sanitizedUsage,
         totalUsage: { ...cumulativeUsage },
       });
       reporter?.turnEnd?.({
         turn,
-        usage: turnResult.usage,
+        usage: sanitizedUsage,
         totalUsage: cumulativeUsage,
         durationMs: Date.now() - turnStart,
       });
@@ -1008,10 +1031,14 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           : await effectiveRegistry.execute(call.name, parsedArgs, toolCtx);
         if (rawResult.ok) {
           dedup.record(call.name, parsedArgs, turn);
-          if (MUTATING_TOOLS.has(call.name)) {
+        }
+        // Any workspace-mutating tool (including bash, background processes,
+        // and MCP tools) may have modified state even when it exits non-zero.
+        if (!dup.duplicate && isWorkspaceMutatingTool(call.name)) {
+          if (rawResult.ok) {
             mutatingToolUsedThisRun = true;
-            dedup.recordMutation(call.name, parsedArgs, turn);
           }
+          dedup.recordMutation(call.name, parsedArgs, turn);
         }
         return {
           call,
@@ -1335,19 +1362,23 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
       }
     }
 
-    await logger.write({
-      type: "session_end",
-      timestamp: new Date().toISOString(),
-      reason: endReason,
-      totalTurns,
-      totalUsage: runUsage,
-      error: endError,
-    });
-    // Emit a definitive idle status as the last status frame so a client that
-    // tracks only `status` (not `done`) can never be stuck on "thinking" after
-    // completion, error, or abort. `done` closes the stream right after.
-    emit({ type: "status", status: "idle" });
-    emit({ type: "done" });
+    try {
+      await logger.write({
+        type: "session_end",
+        timestamp: new Date().toISOString(),
+        reason: endReason,
+        totalTurns,
+        totalUsage: runUsage,
+        error: endError,
+      });
+    } finally {
+      // Emit a definitive idle status as the last status frame so a client that
+      // tracks only `status` (not `done`) can never be stuck on "thinking" after
+      // completion, error, or abort — even when logger.write throws. `done`
+      // closes the stream right after.
+      emit({ type: "status", status: "idle" });
+      emit({ type: "done" });
+    }
   }
 
   return {

@@ -150,25 +150,31 @@ const callMcpToolInputSchema = z.object({
 
 type CallMcpToolInput = z.infer<typeof callMcpToolInputSchema>;
 
-function levenshtein(a: string, b: string): number {
-  const rows = a.length + 1;
-  const cols = b.length + 1;
-  const dp: number[][] = Array.from({ length: rows }, () =>
-    new Array<number>(cols).fill(0),
-  );
-  for (let i = 0; i < rows; i++) dp[i][0] = i;
-  for (let j = 0; j < cols; j++) dp[0][j] = j;
-  for (let i = 1; i < rows; i++) {
-    for (let j = 1; j < cols; j++) {
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      dp[i][j] = Math.min(
-        dp[i - 1][j] + 1,
-        dp[i][j - 1] + 1,
-        dp[i - 1][j - 1] + cost,
-      );
+const MAX_LEVENSHTEIN_LEN = 128;
+
+function levenshtein(rawA: string, rawB: string): number {
+  const a = rawA.length > MAX_LEVENSHTEIN_LEN ? rawA.slice(0, MAX_LEVENSHTEIN_LEN) : rawA;
+  const b = rawB.length > MAX_LEVENSHTEIN_LEN ? rawB.slice(0, MAX_LEVENSHTEIN_LEN) : rawB;
+  if (a === b) return 0;
+  if (a.length === 0) return b.length;
+  if (b.length === 0) return a.length;
+
+  // Keep the DP row sized to the shorter string: O(min(m, n)) memory.
+  const [shortStr, longStr] = a.length <= b.length ? [a, b] : [b, a];
+  let prev = new Array<number>(shortStr.length + 1);
+  let curr = new Array<number>(shortStr.length + 1);
+  for (let j = 0; j <= shortStr.length; j++) prev[j] = j;
+
+  for (let i = 1; i <= longStr.length; i++) {
+    curr[0] = i;
+    const chLong = longStr[i - 1];
+    for (let j = 1; j <= shortStr.length; j++) {
+      const cost = chLong === shortStr[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j]! + 1, curr[j - 1]! + 1, prev[j - 1]! + cost);
     }
+    [prev, curr] = [curr, prev];
   }
-  return dp[a.length][b.length];
+  return prev[shortStr.length]!;
 }
 
 function closestToolNames(name: string, tools: readonly HarnessTool[]): string[] {

@@ -7,6 +7,7 @@ import type {
   ActiveSkill,
   CircuitState,
   FileChangeRecord,
+  ImageAttachment,
   Msg,
   ToolCall,
   TurnUsage,
@@ -146,6 +147,31 @@ function finiteNonNegative(value: unknown): number | null {
     : null;
 }
 
+function sanitizeImages(raw: unknown): ImageAttachment[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: ImageAttachment[] = [];
+  for (const item of raw) {
+    if (
+      !isRecord(item) ||
+      typeof item.mediaType !== "string" ||
+      !item.mediaType ||
+      typeof item.base64 !== "string" ||
+      !item.base64
+    ) {
+      continue;
+    }
+    const img: ImageAttachment = {
+      mediaType: item.mediaType,
+      base64: item.base64,
+    };
+    if (typeof item.label === "string" && item.label) {
+      img.label = item.label;
+    }
+    out.push(img);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 /**
  * Restores conversation history from disk, dropping entries whose discriminator
  * or required fields are malformed instead of letting a later `renderForUi` /
@@ -157,8 +183,12 @@ function sanitizeMessages(raw: unknown): Msg[] {
   for (const value of raw) {
     if (!isRecord(value)) continue;
     const role = value.role;
-    if (role === "system" || role === "user") {
+    if (role === "system") {
       if (typeof value.content === "string") out.push({ role, content: value.content });
+    } else if (role === "user") {
+      if (typeof value.content !== "string") continue;
+      const images = sanitizeImages(value.images);
+      out.push(images ? { role, content: value.content, images } : { role, content: value.content });
     } else if (role === "assistant") {
       const calls: ToolCall[] = Array.isArray(value.calls)
         ? value.calls.flatMap((call) =>
@@ -170,18 +200,24 @@ function sanitizeMessages(raw: unknown): Msg[] {
               : [],
           )
         : [];
-      out.push({
+      const assistantMsg: Extract<Msg, { role: "assistant" }> = {
         role: "assistant",
         content: typeof value.content === "string" ? value.content : null,
         calls,
-      });
+      };
+      if (typeof value.reasoning === "string" && value.reasoning.length > 0) {
+        assistantMsg.reasoning = value.reasoning;
+      }
+      out.push(assistantMsg);
     } else if (role === "tool") {
       if (typeof value.name !== "string" || typeof value.output !== "string") continue;
+      const images = sanitizeImages(value.images);
       out.push({
         role: "tool",
         id: typeof value.id === "string" ? value.id : "",
         name: value.name,
         output: value.output,
+        ...(images ? { images } : {}),
       });
     }
   }
@@ -389,14 +425,14 @@ export class ThreadStore {
           circuitState: t.session.circuitState,
         })),
       };
-      // Write to a sibling temp file and rename atomically so an interrupted
-      // save cannot truncate the existing history.
+      // Write to a uniquely named sibling temp file and rename atomically so an
+      // interrupted or concurrent save cannot collide or truncate history.
       const tmpPath = path.join(
         dir,
-        `.${path.basename(this.storePath)}.${process.pid}.${Date.now()}.tmp`,
+        `.${path.basename(this.storePath)}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}.tmp`,
       );
-      fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), "utf8");
       try {
+        fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), "utf8");
         fs.renameSync(tmpPath, this.storePath);
       } catch (e) {
         try {

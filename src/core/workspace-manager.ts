@@ -38,6 +38,19 @@ export function getDefaultWorkspaceRoot(homeDir = os.homedir()): string {
   return path.join(homeDir, "workspace", "doppo-workspace");
 }
 
+/**
+ * Expands a leading `~` or `~/` / `~\` to `os.homedir()` so workspace paths
+ * and config-directory guards interpret tilde notation identically.
+ */
+export function expandHomePath(rawPath: string, homeDir = os.homedir()): string {
+  const trimmed = rawPath.trim();
+  if (trimmed === "~") return homeDir;
+  if (/^~[\\/]/.test(trimmed)) {
+    return path.resolve(homeDir, trimmed.slice(2));
+  }
+  return trimmed;
+}
+
 function isInside(root: string, target: string): boolean {
   const rel = path.relative(normalizeFsPath(root), normalizeFsPath(target));
   return rel === "" || (!path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${path.sep}`));
@@ -102,11 +115,16 @@ export class WorkspaceManager {
   private ensureCurrentValid(): void {
     let exists = false;
     try {
-      exists = fs.existsSync(this.currentPath);
+      exists = fs.statSync(this.currentPath).isDirectory();
     } catch {
       exists = false;
     }
     if (exists) return;
+    try {
+      fs.mkdirSync(this.defaultRoot, { recursive: true });
+    } catch {
+      // Best-effort recreate if defaultRoot itself was deleted externally.
+    }
     this.currentPath = this.defaultRoot;
     this.sourcePath = null;
     this.sync = null;
@@ -271,12 +289,7 @@ export class WorkspaceManager {
       return { ok: false, error: "フォルダパスを入力してください" };
     }
     // Accept a leading `~` (home) like the settings path overrides do.
-    const expanded =
-      trimmed === "~"
-        ? os.homedir()
-        : /^~[\\/]/.test(trimmed)
-          ? path.resolve(os.homedir(), trimmed.slice(2))
-          : trimmed;
+    const expanded = expandHomePath(trimmed);
     const resolved = path.resolve(expanded);
     try {
       const stat = fs.statSync(resolved);

@@ -127,10 +127,22 @@ function extractModelIds(payload: unknown): string[] {
   return ids;
 }
 
+const BLOCKED_HOSTS = new Set([
+  "localhost",
+  "localhost.localdomain",
+  "ip6-localhost",
+  "ip6-loopback",
+  "metadata.google.internal",
+  "metadata",
+]);
+
 function blockedHost(hostname: string): boolean {
-  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const host = hostname
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "")
+    .toLowerCase();
   if (
-    host === "localhost" ||
+    BLOCKED_HOSTS.has(host) ||
     host.endsWith(".localhost") ||
     host.endsWith(".local") ||
     host.endsWith(".internal")
@@ -175,38 +187,68 @@ export async function fetchProviderModels(
   const fetchImpl = params.fetchImpl ?? fetch;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-  let response: Response;
-  try {
-    response = await fetchImpl(modelsUrl, {
-      method: "GET",
-      headers,
-      signal: controller.signal,
-    });
-  } catch (error) {
-    const reason =
-      error instanceof Error && error.name === "AbortError"
-        ? `request timed out after ${timeoutMs}ms`
-        : error instanceof Error
-          ? error.message
-          : String(error);
-    return catalogFallback(params.catalogModels, reason);
-  } finally {
-    clearTimeout(timer);
-  }
-
-  if (!response.ok) {
-    const status = response.statusText
-      ? `HTTP ${response.status} ${response.statusText}`
-      : `HTTP ${response.status}`;
-    return catalogFallback(params.catalogModels, status);
-  }
+  timer.unref?.();
 
   let payload: unknown;
   try {
-    payload = await response.json();
-  } catch {
-    return catalogFallback(params.catalogModels, "invalid JSON response from /models");
+    let response: Response;
+    try {
+      response = await fetchImpl(modelsUrl, {
+        method: "GET",
+        headers,
+        signal: controller.signal,
+      });
+    } catch (error) {
+      const reason =
+        controller.signal.aborted ||
+        (error instanceof Error && error.name === "AbortError")
+          ? `request timed out after ${timeoutMs}ms`
+          : error instanceof Error
+            ? error.message
+            : String(error);
+      return catalogFallback(params.catalogModels, reason);
+    }
+
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      const status = response.statusText
+        ? `HTTP ${response.status} ${response.statusText}`
+        : `HTTP ${response.status}`;
+      return catalogFallback(params.catalogModels, status);
+    }
+
+    try {
+      // Keep the timeout active while reading/parsing the response body too.
+      payload = await new Promise<unknown>((resolve, reject) => {
+        const onAbort = () => {
+          void response.body?.cancel().catch(() => undefined);
+          reject(new Error(`request timed out after ${timeoutMs}ms`));
+        };
+        if (controller.signal.aborted) {
+          onAbort();
+          return;
+        }
+        controller.signal.addEventListener("abort", onAbort, { once: true });
+        response.json().then(
+          (val) => {
+            controller.signal.removeEventListener("abort", onAbort);
+            resolve(val);
+          },
+          (err) => {
+            controller.signal.removeEventListener("abort", onAbort);
+            reject(err);
+          },
+        );
+      });
+    } catch (error) {
+      const reason = controller.signal.aborted
+        ? `request timed out after ${timeoutMs}ms`
+        : "invalid JSON response from /models";
+      void error;
+      return catalogFallback(params.catalogModels, reason);
+    }
+  } finally {
+    clearTimeout(timer);
   }
 
   const liveIds = extractModelIds(payload);

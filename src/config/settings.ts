@@ -1,9 +1,11 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import {
   ReasoningEffortSchema,
   coerceEffort,
+  getProvider,
   isProviderId,
   isReasoningEffort,
 } from "./model-catalog.js";
@@ -85,6 +87,8 @@ export const SettingsSchema = z.object({
   provider: z.string().default("openai-compatible"),
   /** Per-provider stored API keys so switching providers can restore them. */
   provider_keys: z.record(z.string(), z.string()).default(() => ({})),
+  /** Origin bound to each stored `provider_keys[id]` so secrets never cross origins. */
+  provider_key_origins: z.record(z.string(), z.string()).default(() => ({})),
   /** Provider whose capabilities a `custom` endpoint should borrow. */
   compat_provider: z.string().default("openai-compatible"),
   /** Optional reasoning effort; omitted/unsupported models send no parameter. */
@@ -137,21 +141,69 @@ export function envApiKeyCandidates(providerId: string): string[] {
   return names;
 }
 
+function defaultOriginForProvider(providerId: string): string | null {
+  const preset = getProvider(providerId);
+  return preset && preset.defaultEndpoint ? tryHttpOrigin(preset.defaultEndpoint) : null;
+}
+
 /**
  * Resolves the effective API key for a provider: prefers the stored key in
- * settings, and falls back to `DOPPO_API_KEY_<PROVIDER>` (or `DOPPO_API_KEY`)
- * when no key is stored on disk.
+ * settings (only when bound to the target origin), and falls back to
+ * `DOPPO_API_KEY_<PROVIDER>` (or `DOPPO_API_KEY`) when no key is stored on disk.
+ * When `targetEndpointUrl` is supplied and differs in origin from the stored
+ * key's bound origin, returns `""` so secrets are never sent to another host.
  */
 export function resolveEffectiveApiKey(
-  settings: Pick<Settings, "provider" | "api_key" | "provider_keys">,
+  settings: Pick<Settings, "provider" | "api_key" | "provider_keys"> & {
+    endpoint_url?: string;
+    provider_key_origins?: Record<string, string>;
+  },
   providerId: string = settings.provider,
   env: NodeJS.ProcessEnv = process.env,
+  targetEndpointUrl?: string,
 ): string {
-  const stored =
-    providerId === settings.provider
-      ? settings.api_key.trim() || (settings.provider_keys[providerId]?.trim() ?? "")
-      : (settings.provider_keys[providerId]?.trim() ?? "");
-  if (stored.length > 0) return stored;
+  const targetOrigin = targetEndpointUrl
+    ? tryHttpOrigin(targetEndpointUrl)
+    : providerId === settings.provider && settings.endpoint_url
+      ? tryHttpOrigin(settings.endpoint_url)
+      : null;
+
+  const boundOrigin =
+    settings.provider_key_origins?.[providerId] ??
+    (providerId === settings.provider && settings.endpoint_url
+      ? tryHttpOrigin(settings.endpoint_url)
+      : defaultOriginForProvider(providerId));
+
+  // If a target endpoint URL was explicitly supplied and its origin does not
+  // match the bound/default origin for this provider's key, never send stored
+  // or ambient keys to that different origin.
+  if (targetEndpointUrl) {
+    if (!targetOrigin) return "";
+    if (boundOrigin && targetOrigin !== boundOrigin) return "";
+    if (!boundOrigin && providerId === "custom") return "";
+  }
+
+  const directKey =
+    providerId === settings.provider ? settings.api_key.trim() : "";
+  if (directKey.length > 0) {
+    const activeOrigin = settings.endpoint_url
+      ? tryHttpOrigin(settings.endpoint_url)
+      : null;
+    if (!targetOrigin || !activeOrigin || targetOrigin === activeOrigin) {
+      return directKey;
+    }
+  }
+
+  const storedMapKey = settings.provider_keys[providerId]?.trim() ?? "";
+  if (storedMapKey.length > 0) {
+    const mapBound =
+      settings.provider_key_origins?.[providerId] ??
+      defaultOriginForProvider(providerId);
+    if (!targetOrigin || !mapBound || targetOrigin === mapBound) {
+      return storedMapKey;
+    }
+  }
+
   for (const name of envApiKeyCandidates(providerId)) {
     const val = env[name]?.trim();
     if (val) return val;
@@ -163,6 +215,7 @@ function cloneDefaultSettings(): Settings {
   return {
     ...DEFAULT_SETTINGS,
     provider_keys: { ...DEFAULT_SETTINGS.provider_keys },
+    provider_key_origins: { ...DEFAULT_SETTINGS.provider_key_origins },
     bash_env_allowlist: [...DEFAULT_SETTINGS.bash_env_allowlist],
     mcp_servers: cloneDefaultMcpServers(),
   };
@@ -183,7 +236,7 @@ export function normalizeEndpointBaseUrl(raw: string): string {
     .replace(/\/chat\/completions$/i, "");
 }
 
-function tryHttpOrigin(rawUrl: string): string | null {
+export function tryHttpOrigin(rawUrl: string): string | null {
   try {
     const parsed = new URL(normalizeEndpointBaseUrl(rawUrl));
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
@@ -257,7 +310,7 @@ export function saveSettings(configPath: string, settings: Settings): void {
   }
   const tmpPath = path.join(
     dir,
-    `.${path.basename(configPath)}.${process.pid}.${Date.now()}.tmp`,
+    `.${path.basename(configPath)}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}.tmp`,
   );
   try {
     fs.writeFileSync(tmpPath, JSON.stringify(settings, null, 2), {
@@ -410,17 +463,34 @@ export function applySettingsPatch(
   const nextProviderKeys: Record<string, string> = {
     ...current.provider_keys,
   };
+  const nextProviderKeyOrigins: Record<string, string> = {
+    ...(current.provider_key_origins ?? {}),
+  };
   let nextKey: string;
   if (explicitKey.length > 0) {
-    // A freshly entered key is remembered for this provider.
+    // A freshly entered key is remembered and bound to this origin.
     nextProviderKeys[providerId] = explicitKey;
+    nextProviderKeyOrigins[providerId] = nextOrigin;
     nextKey = explicitKey;
   } else if (providerId !== current.provider) {
-    // Switching providers restores that provider's previously stored key.
-    nextKey = nextProviderKeys[providerId] ?? "";
+    // Switching providers restores that provider's stored key ONLY if the
+    // destination origin matches the origin that key was bound to.
+    const storedOrigin =
+      nextProviderKeyOrigins[providerId] ?? defaultOriginForProvider(providerId);
+    const originMatches = storedOrigin !== null && storedOrigin === nextOrigin;
+    nextKey = originMatches ? (nextProviderKeys[providerId] ?? "") : "";
+  } else if (sameOrigin) {
+    nextKey = current.api_key;
+    if (nextKey.trim().length > 0 && !nextProviderKeyOrigins[providerId]) {
+      nextProviderKeyOrigins[providerId] = nextOrigin;
+    }
   } else {
-    // Same provider: never carry an existing secret across an origin change.
-    nextKey = sameOrigin ? current.api_key : "";
+    // Same provider, origin changed without a new key: clear BOTH `api_key`
+    // AND `provider_keys[providerId]` so `resolveEffectiveApiKey` cannot
+    // resurrect the old secret and transmit it to the new origin.
+    nextKey = "";
+    delete nextProviderKeys[providerId];
+    delete nextProviderKeyOrigins[providerId];
   }
 
   const next: Settings = {
@@ -429,6 +499,7 @@ export function applySettingsPatch(
     model,
     provider: providerId,
     provider_keys: nextProviderKeys,
+    provider_key_origins: nextProviderKeyOrigins,
     compat_provider: compatProvider,
     reasoning_effort: reasoningEffort,
     system_prompt: patch.system_prompt ?? current.system_prompt,

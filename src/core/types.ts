@@ -128,6 +128,55 @@ export interface TurnUsage {
 }
 
 /**
+ * Normalizes a potentially missing/NaN/negative token counter from a provider
+ * into a finite non-negative integer so broken responses never poison totals
+ * or disable auto-compaction.
+ */
+export function finiteNonNegativeInt(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    return 0;
+  }
+  return Math.floor(value);
+}
+
+/**
+ * Sanitizes a raw provider usage object so every numeric field is guaranteed
+ * finite and non-negative.
+ */
+export function sanitizeTurnUsage(usage: Partial<TurnUsage> | undefined | null): TurnUsage {
+  const inputTokens = finiteNonNegativeInt(usage?.inputTokens);
+  const outputTokens = finiteNonNegativeInt(usage?.outputTokens);
+  const rawTotal = finiteNonNegativeInt(usage?.totalTokens);
+  const totalTokens = rawTotal > 0 ? rawTotal : inputTokens + outputTokens;
+  const result: TurnUsage = { inputTokens, outputTokens, totalTokens };
+  if (
+    usage?.cachedInputTokens !== undefined &&
+    typeof usage.cachedInputTokens === "number" &&
+    Number.isFinite(usage.cachedInputTokens) &&
+    usage.cachedInputTokens >= 0
+  ) {
+    result.cachedInputTokens = Math.floor(usage.cachedInputTokens);
+  }
+  return result;
+}
+
+const EPHEMERAL_CONTEXT_MESSAGES = new WeakSet<Msg>();
+
+/**
+ * Marks a message as ephemeral tail-injected context (e.g. `<runtime>`,
+ * `<scratchpad>`, `<goal>`) without mutating its enumerable shape. Used so
+ * DeepSeek tool-reasoning replay still identifies the true active user turn.
+ */
+export function markEphemeralContextMessage<T extends Msg>(msg: T): T {
+  EPHEMERAL_CONTEXT_MESSAGES.add(msg);
+  return msg;
+}
+
+export function isEphemeralContextMessage(msg: Msg): boolean {
+  return EPHEMERAL_CONTEXT_MESSAGES.has(msg);
+}
+
+/**
  * Ephemeral execution state (active workspace, current task) that is injected
  * at the message tail only — never in the static system prefix — so the prefix
  * cache stays warm across turns.

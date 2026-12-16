@@ -24,6 +24,10 @@ const FORBIDDEN_TAGS = [
   "embed",
 ];
 
+// Block `id` and `name` attributes so rendered markdown cannot clobber global
+// DOM properties (`window.*`, `document.*`) or collide with application element IDs.
+const FORBIDDEN_ATTRS = ["id", "name"];
+
 /**
  * @param {{ innerHTML: string, textContent: string }} el
  * @param {string} markdownText
@@ -62,6 +66,7 @@ export function renderMarkdownSafely(el, markdownText, deps) {
     // work, but real DOMPurify drops form controls, styles, frames and plugins.
     safeHtml = deps.DOMPurify.sanitize(parsedHtml, {
       FORBID_TAGS: FORBIDDEN_TAGS,
+      FORBID_ATTR: FORBIDDEN_ATTRS,
     });
   } catch {
     el.textContent = raw;

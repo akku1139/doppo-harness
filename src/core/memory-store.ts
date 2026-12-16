@@ -26,8 +26,34 @@ export interface MemoryApplyArgs {
   content: string;
 }
 
+const WINDOWS_RESERVED_KEY = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+
 function isHeading(line: string): boolean {
   return /^#{1,6}\s+\S/.test(line.trim());
+}
+
+/**
+ * Tracks CommonMark fenced code blocks (backtick or tilde runs of >= 3 chars)
+ * so `#` comments inside code examples are never mistaken for markdown headings.
+ */
+function updateFenceState(
+  line: string,
+  activeFence: { char: string; length: number } | null,
+): { char: string; length: number } | null {
+  const match = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+  if (!match) return activeFence;
+  const run = match[1]!;
+  const ch = run[0]!;
+  const rest = match[2] ?? "";
+  if (!activeFence) {
+    // Info strings for backtick fences cannot contain backticks.
+    if (ch === "`" && rest.includes("`")) return null;
+    return { char: ch, length: run.length };
+  }
+  if (ch === activeFence.char && run.length >= activeFence.length && rest.trim() === "") {
+    return null;
+  }
+  return activeFence;
 }
 
 /**
@@ -62,18 +88,34 @@ function normalizeSectionName(raw: unknown): string {
 
 /**
  * Matches a section body: from the section heading up to (excluding) the next
- * heading. Used for append-into-section and section replacement.
+ * heading outside fenced code blocks. Used for append-into-section and section replacement.
  */
 function findSectionRange(lines: string[], section: string): { start: number; end: number } | null {
   const target = headingName(section);
   if (!target) return null;
+  let fence: { char: string; length: number } | null = null;
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!.trim();
+    const rawLine = lines[i]!;
+    const nextFence = updateFenceState(rawLine, fence);
+    if (nextFence !== fence) {
+      fence = nextFence;
+      continue;
+    }
+    if (fence) continue;
+    const line = rawLine.trim();
     if (!isHeading(line)) continue;
     if (headingName(line) === target) {
       let end = lines.length;
+      let innerFence: { char: string; length: number } | null = null;
       for (let j = i + 1; j < lines.length; j++) {
-        if (isHeading(lines[j]!)) {
+        const innerLine = lines[j]!;
+        const nextInner = updateFenceState(innerLine, innerFence);
+        if (nextInner !== innerFence) {
+          innerFence = nextInner;
+          continue;
+        }
+        if (innerFence) continue;
+        if (isHeading(innerLine)) {
           end = j;
           break;
         }
@@ -99,16 +141,34 @@ export class ProjectMemoryStore {
   }
 
   pathFor(key: string): string {
-    const safe = key.replace(/[^a-z0-9_-]/gi, "");
-    return path.join(this.memoryDir, `${safe || "project"}.md`);
+    const cleaned = key.replace(/[^a-z0-9_-]/gi, "") || "project";
+    const safe = WINDOWS_RESERVED_KEY.test(cleaned) ? `project-${cleaned}` : cleaned;
+    return path.join(this.memoryDir, `${safe}.md`);
   }
 
   read(pathOrKey: string): string {
+    const res = this.readStrict(pathOrKey);
+    return res.ok ? res.content : "";
+  }
+
+  /**
+   * Reads memory while distinguishing missing files (`ENOENT` -> empty string)
+   * from real I/O errors so read-modify-write callers fail closed instead of
+   * silently wiping existing memory.
+   */
+  readStrict(pathOrKey: string): MemoryWriteResult {
     try {
       const key = this.toKey(pathOrKey);
-      return fs.readFileSync(this.pathFor(key), "utf8");
-    } catch {
-      return "";
+      return { ok: true, content: fs.readFileSync(this.pathFor(key), "utf8") };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT") {
+        return { ok: true, content: "" };
+      }
+      return {
+        ok: false,
+        error: `ERROR: failed to read existing memory: ${err instanceof Error ? err.message : String(err)}`,
+      };
     }
   }
 
@@ -120,11 +180,22 @@ export class ProjectMemoryStore {
         error: `ERROR: memory exceeds the ${MEMORY_MAX_CHARS} char cap (${chars}). Trim it (drop stale sections) and retry.`,
       };
     }
+    const targetPath = this.pathFor(this.toKey(pathOrKey));
+    const tmpPath = path.join(
+      this.memoryDir,
+      `.${path.basename(targetPath)}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}.tmp`,
+    );
     try {
       fs.mkdirSync(this.memoryDir, { recursive: true });
-      fs.writeFileSync(this.pathFor(this.toKey(pathOrKey)), content, "utf8");
+      fs.writeFileSync(tmpPath, content, "utf8");
+      fs.renameSync(tmpPath, targetPath);
       return { ok: true, content };
     } catch (e) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup failure
+      }
       return { ok: false, error: `ERROR: failed to write memory: ${String(e)}` };
     }
   }
@@ -136,7 +207,8 @@ export class ProjectMemoryStore {
     if (/[\\/]/.test(pathOrKey) || pathOrKey.startsWith(".")) {
       return this.projectKeyForPath(pathOrKey);
     }
-    return pathOrKey.replace(/[^a-z0-9_-]/gi, "") || "project";
+    const cleaned = pathOrKey.replace(/[^a-z0-9_-]/gi, "") || "project";
+    return WINDOWS_RESERVED_KEY.test(cleaned) ? `project-${cleaned}` : cleaned;
   }
 
   /** Section-aware edit against the current content. Caller persists the result. */
@@ -226,10 +298,20 @@ export function summarizeMemory(content: string): string {
   const charCount = [...trimmed].length;
   if (charCount <= MEMORY_INLINE_LIMIT) return trimmed;
   const lines = trimmed.split("\n");
-  const headings = lines
-    .filter((l) => isHeading(l))
-    .slice(0, MAX_HEADING_LINES)
-    .map((l) => l.trim());
+  const headings: string[] = [];
+  let fence: { char: string; length: number } | null = null;
+  for (const line of lines) {
+    const nextFence = updateFenceState(line, fence);
+    if (nextFence !== fence) {
+      fence = nextFence;
+      continue;
+    }
+    if (fence) continue;
+    if (isHeading(line)) {
+      headings.push(line.trim());
+      if (headings.length >= MAX_HEADING_LINES) break;
+    }
+  }
   const totalLines = lines.length;
   return [
     `(${totalLines} 行 / ${charCount} 文字 — 全文は read_memory で取得)`,

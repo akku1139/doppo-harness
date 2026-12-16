@@ -83,12 +83,15 @@ export function createGrepSearchTool(): HarnessTool<GrepSearchInput> {
       const baseStat = await fs.stat(baseDir).catch(() => null);
       const isFile = baseStat?.isFile() ?? false;
       // Workspace-internal hits stay root-relative (stable, testable);
-      // extra-directory hits are base-relative so the agent can read them
-      // straight back through the same extra-dir registration.
+      // extra-directory hits are relative to the registered extraDir so the
+      // agent can read them back consistently.
+      const matchingExtra = isFile
+        ? (ctx.session.extraDirs ?? []).find((dir) => isWithinRoot(dir, baseDir))
+        : undefined;
       const relBase = isWithinRoot(ctx.rootDir, baseDir)
         ? ctx.rootDir
         : isFile
-          ? path.dirname(baseDir)
+          ? matchingExtra ?? path.dirname(baseDir)
           : baseDir;
 
       const processFile = async (abs: string): Promise<void> => {

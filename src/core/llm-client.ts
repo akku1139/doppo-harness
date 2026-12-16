@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createGoogleGenerativeAI } from "@ai-sdk/google";
 import { createOpenAI } from "@ai-sdk/openai";
@@ -16,7 +17,13 @@ import {
 } from "../config/settings.js";
 import { resolveReasoningEffort } from "../config/model-catalog.js";
 import { detectModelFamily } from "./model-adapter.js";
-import type { Msg, ToolCall, TurnUsage } from "./types.js";
+import {
+  isEphemeralContextMessage,
+  sanitizeTurnUsage,
+  type Msg,
+  type ToolCall,
+  type TurnUsage,
+} from "./types.js";
 
 export type NativeTransportKind =
   | "anthropic"
@@ -377,10 +384,13 @@ export function toModelMessages(
   const preserveToolReasoning = opts.preserveToolReasoning === true;
   // DeepSeek only accepts `reasoning_content` replayed inside the active tool
   // loop; prior turns must omit it to save input tokens (official guidance).
+  // Skip ephemeral tail-injected context messages (`<runtime>`, `<scratchpad>`,
+  // etc.) so they do not mask the real active user turn.
   let lastUserIndex = -1;
   if (preserveToolReasoning) {
     for (let idx = messages.length - 1; idx >= 0; idx--) {
-      if (messages[idx]!.role === "user") {
+      const candidate = messages[idx]!;
+      if (candidate.role === "user" && !isEphemeralContextMessage(candidate)) {
         lastUserIndex = idx;
         break;
       }
@@ -588,7 +598,8 @@ export function createAiSdkLlmClient(settings: Settings): LlmClient {
       });
 
       // On abort, the SDK's toolCalls/totalUsage promises may never settle. Do
-      // not wait for them: return whatever text streamed so far and stop.
+      // not touch them when already aborted: return whatever text streamed so
+      // far and stop.
       if (req.abortSignal.aborted) {
         return {
           text,
@@ -597,13 +608,56 @@ export function createAiSdkLlmClient(settings: Settings): LlmClient {
         };
       }
 
-      const [rawToolCalls, rawUsage] = await Promise.all([
-        result.toolCalls,
-        result.totalUsage,
-      ]);
+      const toolCallsPromise = Promise.resolve(result.toolCalls);
+      const totalUsagePromise = Promise.resolve(result.totalUsage);
 
+      const settled = await new Promise<
+        | { aborted: true }
+        | {
+            aborted: false;
+            rawToolCalls: Awaited<typeof result.toolCalls>;
+            rawUsage: Awaited<typeof result.totalUsage>;
+          }
+      >((resolve, reject) => {
+        const onAbort = (): void => {
+          // Suppress any late rejection once we stop waiting on these promises.
+          void toolCallsPromise.catch(() => undefined);
+          void totalUsagePromise.catch(() => undefined);
+          resolve({ aborted: true });
+        };
+        if (req.abortSignal.aborted) {
+          onAbort();
+          return;
+        }
+        req.abortSignal.addEventListener("abort", onAbort, { once: true });
+        Promise.all([toolCallsPromise, totalUsagePromise]).then(
+          ([rawToolCalls, rawUsage]) => {
+            req.abortSignal.removeEventListener("abort", onAbort);
+            resolve({ aborted: false, rawToolCalls, rawUsage });
+          },
+          (err) => {
+            req.abortSignal.removeEventListener("abort", onAbort);
+            if (req.abortSignal.aborted) {
+              resolve({ aborted: true });
+            } else {
+              reject(err);
+            }
+          },
+        );
+      });
+
+      if (settled.aborted) {
+        return {
+          text,
+          toolCalls: [],
+          usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+        };
+      }
+
+      const { rawToolCalls, rawUsage } = settled;
+      const fallbackPrefix = crypto.randomBytes(4).toString("hex");
       const toolCalls: ToolCall[] = (rawToolCalls ?? []).map((tc, i) => ({
-        id: tc.toolCallId || `call_${i}`,
+        id: tc.toolCallId || `call_${fallbackPrefix}_${i}`,
         name: tc.toolName,
         arguments:
           typeof tc.input === "string"
@@ -611,17 +665,20 @@ export function createAiSdkLlmClient(settings: Settings): LlmClient {
             : JSON.stringify(tc.input ?? {}),
       }));
 
-      const inputTokens = rawUsage?.inputTokens ?? 0;
-      const outputTokens = rawUsage?.outputTokens ?? 0;
-      const totalTokens = rawUsage?.totalTokens ?? inputTokens + outputTokens;
       const cachedInputTokens =
         rawUsage?.inputTokenDetails?.cacheReadTokens ??
         rawUsage?.cachedInputTokens;
+      const usage = sanitizeTurnUsage({
+        inputTokens: rawUsage?.inputTokens,
+        outputTokens: rawUsage?.outputTokens,
+        totalTokens: rawUsage?.totalTokens,
+        cachedInputTokens,
+      });
 
       return {
         text,
         toolCalls,
-        usage: { inputTokens, outputTokens, totalTokens, cachedInputTokens },
+        usage,
       };
     },
   };

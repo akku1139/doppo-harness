@@ -920,7 +920,7 @@ describe("Hono Harness Server", () => {
     fs.mkdirSync(sourceB, { recursive: true });
 
     let releaseRun!: () => void;
-    const runGate = new Promise<void>((r) => {
+    let runGate = new Promise<void>((r) => {
       releaseRun = r;
     });
     let turnStarted!: () => void;
@@ -981,13 +981,49 @@ describe("Hono Harness Server", () => {
     });
     await startedPromise;
 
-    // Switch workspace to sourceB (and plant a staging edit in B) + create thread B mid-run.
+    // Switch workspace to sourceB (and plant a staging edit in B) mid-run
+    // without aborting Thread A so Thread A completes cleanly.
     await app.request("/api/workspaces/select", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ path: sourceB }),
     });
     fs.writeFileSync(path.join(state.workspace.getStagingPath(), "leak.ts"), "bad\n", "utf8");
+
+    // Wait briefly so updatedAt ticks forward if touched.
+    await new Promise((r) => setTimeout(r, 20));
+    releaseRun();
+    await runRes.text();
+
+    // Auto-apply must apply to sourceA (captured at run start), NEVER leak into sourceB.
+    expect(fs.existsSync(path.join(sourceA, "from-a.ts"))).toBe(true);
+    expect(fs.existsSync(path.join(sourceB, "leak.ts"))).toBe(false);
+
+    // Now verify creating Thread B mid-run aborts Thread A without touching
+    // Thread B's updatedAt or auto-applying aborted edits.
+    await app.request("/api/workspaces/select", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: sourceA }),
+    });
+    fs.writeFileSync(path.join(state.workspace.getStagingPath(), "aborted.ts"), "draft\n", "utf8");
+    step = 1;
+    let releaseSecond!: () => void;
+    runGate = new Promise<void>((r) => {
+      releaseSecond = r;
+    });
+    let secondStarted!: () => void;
+    const secondStartedPromise = new Promise<void>((r) => {
+      secondStarted = r;
+    });
+    turnStarted = secondStarted;
+
+    const runRes2 = await app.request("/api/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "second run" }),
+    });
+    await secondStartedPromise;
 
     const createRes = await app.request("/api/threads", {
       method: "POST",
@@ -999,10 +1035,9 @@ describe("Hono Harness Server", () => {
     };
     const threadBInitialUpdated = created.threads.find((t) => t.id === created.id)?.updatedAt;
 
-    // Wait briefly so updatedAt ticks forward if touched.
     await new Promise((r) => setTimeout(r, 20));
-    releaseRun();
-    await runRes.text();
+    releaseSecond();
+    await runRes2.text();
 
     // Thread B's updatedAt must NOT have been touched by Thread A's finally block.
     const afterList = (await (await app.request("/api/threads")).json()) as {
@@ -1010,10 +1045,8 @@ describe("Hono Harness Server", () => {
     };
     expect(afterList.threads.find((t) => t.id === created.id)?.updatedAt).toBe(threadBInitialUpdated);
     expect(afterList.threads.find((t) => t.id === threadAId)).toBeDefined();
-
-    // Auto-apply must apply to sourceA (captured at run start), NEVER leak into sourceB.
-    expect(fs.existsSync(path.join(sourceA, "from-a.ts"))).toBe(true);
-    expect(fs.existsSync(path.join(sourceB, "leak.ts"))).toBe(false);
+    // Aborted run must NOT auto-apply uncommitted staging edits to sourceA.
+    expect(fs.existsSync(path.join(sourceA, "aborted.ts"))).toBe(false);
   });
 
   it("serves the model catalog and applies provider/model/effort with key-origin protection", async () => {

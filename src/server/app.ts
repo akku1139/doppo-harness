@@ -9,6 +9,7 @@ import {
   normalizeEndpointBaseUrl,
   resolveEffectiveApiKey,
   saveSettings,
+  tryHttpOrigin,
   type Settings,
 } from "../config/settings.js";
 import {
@@ -40,7 +41,7 @@ import {
   sanitizeGeneratedTitle,
   ThreadStore,
 } from "../core/thread-store.js";
-import { WorkspaceManager } from "../core/workspace-manager.js";
+import { expandHomePath, WorkspaceManager } from "../core/workspace-manager.js";
 import {
   buildTextProtocolDirective,
   parseTextToolCallsDetailed,
@@ -96,6 +97,8 @@ export interface HarnessState {
   activeRuns: Map<string, AbortController>;
   /** Lifecycle manager for configured stdio MCP servers (Playwright enabled by default). */
   mcp: McpManager;
+  /** Gracefully aborts active runs, cancels pending approvals, and closes MCP servers. */
+  shutdown: () => Promise<void>;
 }
 
 export interface CreateHarnessAppOptions {
@@ -233,6 +236,37 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     }
   };
 
+  const activeRunWaiters = new Map<string, Promise<void>>();
+  const activeRuns = new Map<string, AbortController>();
+
+  const shutdown = async (): Promise<void> => {
+    for (const [id] of Array.from(pendingBashApprovals.entries())) {
+      settlePendingApproval(id, {
+        approved: false,
+        reason: "サーバー終了のため承認をキャンセルしました",
+      });
+    }
+    for (const controller of Array.from(activeRuns.values())) {
+      controller.abort();
+    }
+    const waiters = Array.from(activeRunWaiters.values());
+    if (waiters.length > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled(waiters),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 3_000);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    mcp.closeAll();
+  };
+
   const state: HarnessState = {
     settings: loadSettings(options.configPath),
     get session() {
@@ -243,8 +277,9 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     rootDir: options.rootDir,
     configPath: options.configPath,
     logsDir: options.logsDir,
-    activeRuns: new Map(),
+    activeRuns,
     mcp,
+    shutdown,
   };
 
   if (mcpEnabled) {
@@ -289,7 +324,9 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
   const touchesConfigDir = (candidate: string): boolean => {
     if (!isDedicatedConfigDir()) return false;
     const cfg = resolveForCompare(configDir);
-    const target = resolveForCompare(candidate);
+    // Expand leading `~` identically to WorkspaceManager.selectDirectory so
+    // `~/.doppo` or `~` can never bypass the config-directory guard.
+    const target = resolveForCompare(expandHomePath(candidate));
     // Reject the config dir itself, anything beneath it (where the key lives)
     // and any ancestor that would expose it recursively.
     return isPathWithin(cfg, target) || isPathWithin(target, cfg);
@@ -298,7 +335,6 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
   const activeThreadId = () => state.threads.getActiveThread().id;
   const activeController = () =>
     state.activeRuns.get(activeThreadId()) ?? null;
-  const activeRunWaiters = new Map<string, Promise<void>>();
 
   const stopAndAwaitRun = async (id: string): Promise<void> => {
     state.activeRuns.get(id)?.abort();
@@ -804,28 +840,47 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
 
     const explicitKey =
       typeof body.api_key === "string" ? body.api_key.trim() : "";
+    const targetOrigin = tryHttpOrigin(targetEndpoint);
     const nextProviderKeys: Record<string, string> = {
       ...state.settings.provider_keys,
     };
+    const nextProviderKeyOrigins: Record<string, string> = {
+      ...(state.settings.provider_key_origins ?? {}),
+    };
     if (explicitKey.length > 0) {
       nextProviderKeys[providerId] = explicitKey;
+      if (targetOrigin) {
+        nextProviderKeyOrigins[providerId] = targetOrigin;
+      }
     }
+    // Never forward a stored key to a different origin than the one it was bound to.
     const effectiveKey =
       explicitKey ||
-      nextProviderKeys[providerId] ||
-      (state.settings.provider === providerId ? state.settings.api_key : "");
+      resolveEffectiveApiKey(state.settings, providerId, process.env, targetEndpoint);
 
     const nextSettings: Settings = {
       ...state.settings,
       provider_keys: nextProviderKeys,
+      provider_key_origins: nextProviderKeyOrigins,
     };
     if (providerId === state.settings.provider) {
-      nextSettings.api_key = effectiveKey;
       if (provider.kind === "local") {
+        const prevOrigin = tryHttpOrigin(state.settings.endpoint_url);
+        const originChanged =
+          prevOrigin !== null && targetOrigin !== null && prevOrigin !== targetOrigin;
+        if (originChanged && explicitKey.length === 0) {
+          delete nextProviderKeys[providerId];
+          delete nextProviderKeyOrigins[providerId];
+          nextSettings.api_key = "";
+        } else {
+          nextSettings.api_key = effectiveKey;
+        }
         nextSettings.endpoint_url = targetEndpoint;
         if (compat.compatProvider !== undefined) {
           nextSettings.compat_provider = compat.compatProvider;
         }
+      } else {
+        nextSettings.api_key = effectiveKey;
       }
     }
 
@@ -899,8 +954,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       typeof body.api_key === "string" ? body.api_key.trim() : "";
     const effectiveKey =
       explicitKey ||
-      state.settings.provider_keys[providerId] ||
-      (state.settings.provider === providerId ? state.settings.api_key : "");
+      resolveEffectiveApiKey(state.settings, providerId, process.env, targetEndpoint);
 
     const { catalogModels, fallbackModel } = providerModelCatalog(
       provider,
@@ -1025,7 +1079,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     return c.json({
       ok: true,
       catalog,
-      has_key: state.settings.api_key.trim().length > 0,
+      has_key: resolveEffectiveApiKey(state.settings).length > 0,
       connectedProviders: catalog.connectedProviders,
     });
   });
@@ -1103,7 +1157,11 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
   // switches to it; the original thread is left completely untouched.
   app.post("/api/threads/:id/fork", async (c) => {
     const id = c.req.param("id");
+    const currentActiveId = activeThreadId();
     await stopAndAwaitRun(id);
+    if (currentActiveId !== id) {
+      await stopAndAwaitRun(currentActiveId);
+    }
     const forked = state.threads.forkThread(id);
     if (!forked) {
       return c.text("スレッドが見つかりません", 404);
@@ -1279,7 +1337,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     if (typeof body.path !== "string" || !body.path.trim()) {
       return c.text("path は必須です", 400);
     }
-    const candidate = path.resolve(body.path.trim());
+    const candidate = path.resolve(expandHomePath(body.path));
     let stat: fs.Stats;
     try {
       stat = fs.statSync(candidate);
@@ -1312,7 +1370,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     if (typeof body.path !== "string" || !body.path.trim()) {
       return c.text("path は必須です", 400);
     }
-    const target = path.resolve(body.path.trim()).toLowerCase();
+    const target = path.resolve(expandHomePath(body.path)).toLowerCase();
     const next = state.session.extraDirs.filter((d) => d.toLowerCase() !== target);
     if (next.length === state.session.extraDirs.length) {
       return c.text(`登録されていません: ${body.path}`, 404);
@@ -1420,17 +1478,25 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
         // Tool results live ONLY in the ephemeral session.
         ephemeral.push({
           role: "assistant",
-          content: result.text,
-          calls,
+          content: result.text || null,
+          calls: textProtocol ? [] : calls,
         });
         for (const call of calls) {
           const outcome = await btwRegistry.execute(call.name, call.arguments, toolCtx);
-          ephemeral.push({
-            role: "tool",
-            id: call.id,
-            name: call.name,
-            output: contextManager.truncateOutput(outcome.output).text,
-          });
+          const truncatedOutput = contextManager.truncateOutput(outcome.output).text;
+          if (textProtocol) {
+            ephemeral.push({
+              role: "user",
+              content: `TOOL RESULT (${call.name})\n${truncatedOutput}`,
+            });
+          } else {
+            ephemeral.push({
+              role: "tool",
+              id: call.id,
+              name: call.name,
+              output: truncatedOutput,
+            });
+          }
         }
       }
       if (!answer) answer = "(ツール実行の上限に達したため回答を生成できませんでした)";
@@ -1628,6 +1694,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
             logger,
             reporter,
             abortSignal: controller.signal,
+            extraDirs: runThread.session.extraDirs,
           },
           req,
         );
@@ -1800,6 +1867,56 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
                 }
               }
 
+              const effectiveDoppoHome =
+                process.env.DOPPO_HOME?.trim() || path.dirname(state.configPath);
+              const requestBashApproval = (req: BashApprovalRequest) => {
+                if (controller.signal.aborted) {
+                  return Promise.resolve({
+                    approved: false,
+                    reason: "実行が中断されました",
+                  });
+                }
+                const id = crypto.randomUUID();
+                return new Promise<BashApprovalDecision>((resolve) => {
+                  const onAbort = () => {
+                    settlePendingApproval(id, {
+                      approved: false,
+                      reason: "実行が中断されました",
+                    });
+                  };
+                  const wrappedResolve = (decision: BashApprovalDecision) => {
+                    controller.signal.removeEventListener("abort", onAbort);
+                    resolve(decision);
+                  };
+                  const timer = setTimeout(() => {
+                    settlePendingApproval(id, {
+                      approved: false,
+                      timedOut: true,
+                      reason: "承認待ちがタイムアウトしました",
+                    });
+                  }, bashApprovalTimeoutMs);
+                  if (typeof timer.unref === "function") {
+                    timer.unref();
+                  }
+                  pendingBashApprovals.set(id, {
+                    threadId,
+                    resolve: wrappedResolve,
+                    settled: false,
+                    timer,
+                  });
+                  controller.signal.addEventListener("abort", onAbort, {
+                    once: true,
+                  });
+                  emit({
+                    type: "bash-approval-request",
+                    id,
+                    command: req.command,
+                    reasons: req.reasons,
+                    timeoutMs: bashApprovalTimeoutMs,
+                  });
+                });
+              };
+
               await runAgentLoop({
                 session: runThread.session,
                 settings: settingsSnapshot,
@@ -1817,55 +1934,8 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
                 enableModelAdaptation: options.createLlmClient === undefined,
                 spawnSubagent,
                 memoryStore,
-                doppoHome:
-                  process.env.DOPPO_HOME?.trim() || path.dirname(state.configPath),
-                requestBashApproval: (req: BashApprovalRequest) => {
-                  if (controller.signal.aborted) {
-                    return Promise.resolve({
-                      approved: false,
-                      reason: "実行が中断されました",
-                    });
-                  }
-                  const id = crypto.randomUUID();
-                  return new Promise<BashApprovalDecision>((resolve) => {
-                    const onAbort = () => {
-                      settlePendingApproval(id, {
-                        approved: false,
-                        reason: "実行が中断されました",
-                      });
-                    };
-                    const wrappedResolve = (decision: BashApprovalDecision) => {
-                      controller.signal.removeEventListener("abort", onAbort);
-                      resolve(decision);
-                    };
-                    const timer = setTimeout(() => {
-                      settlePendingApproval(id, {
-                        approved: false,
-                        timedOut: true,
-                        reason: "承認待ちがタイムアウトしました",
-                      });
-                    }, bashApprovalTimeoutMs);
-                    if (typeof timer.unref === "function") {
-                      timer.unref();
-                    }
-                    pendingBashApprovals.set(id, {
-                      threadId,
-                      resolve: wrappedResolve,
-                      settled: false,
-                      timer,
-                    });
-                    controller.signal.addEventListener("abort", onAbort, {
-                      once: true,
-                    });
-                    emit({
-                      type: "bash-approval-request",
-                      id,
-                      command: req.command,
-                      reasons: req.reasons,
-                      timeoutMs: bashApprovalTimeoutMs,
-                    });
-                  });
-                },
+                doppoHome: effectiveDoppoHome,
+                requestBashApproval,
                 runAuditor: auditorEnabled
                   ? (req: AuditRequest) =>
                       runAuditor(
@@ -1876,13 +1946,17 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
                           logger,
                           reporter,
                           abortSignal: controller.signal,
+                          requestBashApproval,
+                          doppoHome: effectiveDoppoHome,
+                          extraDirs: runThread.session.extraDirs,
                         },
                         req,
                       )
                   : undefined,
-                onComplete: async () => {
-                  // Auto-apply staged changes to Source at turn end using the
-                  // workspace sync captured when this run began.
+                onComplete: async ({ endReason }) => {
+                  // Only auto-apply when the agent loop completed cleanly;
+                  // never apply half-finished edits from stopped/errored/audit_failed runs.
+                  if (endReason !== "completed") return;
                   if (settingsSnapshot.apply_mode !== "auto") return;
                   if (!capturedSync) return;
                   const result = capturedSync.accept();

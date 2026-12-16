@@ -6,6 +6,8 @@ import {
   type SkillEntry,
 } from "../core/skill-index.js";
 
+const MAX_SKILL_FILE_BYTES = 512 * 1024;
+
 const ReadSkillInputSchema = z.object({
   name: z.string().min(1),
 });
@@ -36,6 +38,13 @@ export function createReadSkillTool(entries: readonly SkillEntry[]): HarnessTool
       }
       let body: string;
       try {
+        const stat = await fs.stat(entry.path);
+        if (stat.size > MAX_SKILL_FILE_BYTES) {
+          return {
+            ok: false,
+            output: `ERROR: skill file ${entry.name} is too large (${stat.size} bytes; limit ${MAX_SKILL_FILE_BYTES})`,
+          };
+        }
         body = await fs.readFile(entry.path, "utf8");
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);

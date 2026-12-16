@@ -781,7 +781,7 @@
         }
         await saveGoal({ goal: arg, status: "working" });
         appendSideNote("/goal", [`ゴールを設定しました: ${arg}`]);
-        await runOrStop(arg);
+        if (!isRunning) await runOrStop(arg);
         return;
       }
       case "btw": {
@@ -808,7 +808,7 @@
         if (!applyThreadList(seq, body)) return;
         await renderSession();
         appendSideNote("/fork", [`新スレッド「${body.title || "新しいスレッド"}」に分岐しました（元スレッドはそのまま残っています）`]);
-        if (arg) await runOrStop(arg);
+        if (arg && !isRunning) await runOrStop(arg);
         return;
       }
       case "add-dir": {
@@ -889,7 +889,7 @@
         const body = await res.json();
         const skillLabel = (body.activeSkill && body.activeSkill.name) || skillName;
         appendSideNote("/skills", [`スキル「${skillLabel}」をこのスレッドに適用しました（末尾注入・プレフィックス不変）`]);
-        if (rest) await runOrStop(rest);
+        if (rest && !isRunning) await runOrStop(rest);
         return;
       }
       default:
@@ -1275,8 +1275,14 @@
             reportError(new Error(`HTTP ${res.status}`), "スレッド削除");
             return;
           }
+          const prevActive = activeThreadId;
           if (!applyThreadList(seq, await res.json())) return;
-          await renderSession();
+          // Only reload the timeline when the deleted thread was active or the
+          // active thread changed; deleting an inactive thread must not wipe an
+          // in-progress streaming reply on the active thread.
+          if (isActive || activeThreadId !== prevActive) {
+            await renderSession();
+          }
         } catch (err) {
           if (seq === threadsLoadSeq) reportError(err, "スレッド削除");
         }
@@ -2551,38 +2557,46 @@
     };
   }
 
-  async function saveGoal(patch) {
+  let goalSaveChain = Promise.resolve();
+
+  function saveGoal(patch) {
     const threadId = activeThreadId;
-    if (!threadId) return;
+    if (!threadId) return Promise.resolve();
     const saveSeq = ++goalSaveSeq;
-    try {
-      const res = await fetch(
-        `/api/threads/${encodeURIComponent(threadId)}/goal`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(patch),
-        },
-      );
-      // Only the newest save for the still-active thread may paint the panel.
-      if (saveSeq !== goalSaveSeq || threadId !== activeThreadId) return;
-      if (res.ok) {
-        const body = await res.json();
-        if (threadId !== activeThreadId) return;
-        // This response is newer than any in-flight panel load.
-        goalLoadSeq += 1;
-        renderGoalState(body.goal || null);
-        // The draft and the persisted state now match: the Save button is a
-        // dirty indicator, so return it to its disabled resting state.
-        if (goalSaveBtn) goalSaveBtn.disabled = true;
-      } else {
-        showToast(await res.text(), "error");
+    // Serialize goal writes so rapid checkbox/input updates never arrive
+    // out of order on the server and clobber newer edits.
+    const run = async () => {
+      try {
+        const res = await fetch(
+          `/api/threads/${encodeURIComponent(threadId)}/goal`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(patch),
+          },
+        );
+        // Only the newest save for the still-active thread may paint the panel.
+        if (saveSeq !== goalSaveSeq || threadId !== activeThreadId) return;
+        if (res.ok) {
+          const body = await res.json();
+          if (threadId !== activeThreadId) return;
+          // This response is newer than any in-flight panel load.
+          goalLoadSeq += 1;
+          renderGoalState(body.goal || null);
+          // The draft and the persisted state now match: the Save button is a
+          // dirty indicator, so return it to its disabled resting state.
+          if (goalSaveBtn) goalSaveBtn.disabled = true;
+        } else {
+          showToast(await res.text(), "error");
+        }
+      } catch (err) {
+        if (saveSeq === goalSaveSeq && threadId === activeThreadId) {
+          reportError(err, "ゴールの保存");
+        }
       }
-    } catch (err) {
-      if (saveSeq === goalSaveSeq && threadId === activeThreadId) {
-        reportError(err, "ゴールの保存");
-      }
-    }
+    };
+    goalSaveChain = goalSaveChain.then(run, run);
+    return goalSaveChain;
   }
 
   async function loadGoalPanel() {
@@ -2861,6 +2875,26 @@
     bashApprovalModal.classList.remove("hidden");
   }
 
+  let bashApprovalExpiryTimer = null;
+
+  function clearBashApprovalTimer() {
+    if (bashApprovalExpiryTimer) {
+      clearTimeout(bashApprovalExpiryTimer);
+      bashApprovalExpiryTimer = null;
+    }
+  }
+
+  function scheduleBashApprovalExpiry(item) {
+    clearBashApprovalTimer();
+    const timeoutMs = Number(item && item.timeoutMs);
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return;
+    bashApprovalExpiryTimer = setTimeout(() => {
+      if (activeBashApproval !== item || bashApprovalPosting) return;
+      showToast("Bash 承認リクエストがタイムアウトしました", "error");
+      advanceBashApproval();
+    }, timeoutMs + 500);
+  }
+
   function enqueueBashApproval(ev) {
     if (!ev || !ev.id) return;
     const id = String(ev.id);
@@ -2886,21 +2920,27 @@
     bashApprovalPosting = false;
     setBashApprovalButtonsDisabled(false);
     renderBashApproval();
+    scheduleBashApprovalExpiry(item);
     if (bashApprovalApprove) bashApprovalApprove.focus();
   }
 
   function advanceBashApproval() {
+    clearBashApprovalTimer();
     activeBashApproval = bashApprovalQueue.length > 0 ? bashApprovalQueue.shift() : null;
     bashApprovalPosting = false;
     setBashApprovalButtonsDisabled(false);
     renderBashApproval();
-    if (activeBashApproval && bashApprovalApprove) bashApprovalApprove.focus();
+    if (activeBashApproval) {
+      scheduleBashApprovalExpiry(activeBashApproval);
+      if (bashApprovalApprove) bashApprovalApprove.focus();
+    }
   }
 
   async function resolveBashApproval(approved, reason) {
     if (!activeBashApproval || bashApprovalPosting) return;
     const item = activeBashApproval;
     bashApprovalPosting = true;
+    clearBashApprovalTimer();
     setBashApprovalButtonsDisabled(true);
     const body = { approved: Boolean(approved) };
     if (!approved && reason) body.reason = reason;
@@ -2910,24 +2950,40 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
+      // If the run ended or approvals were cleared while POST was in flight,
+      // do not touch the newly-active state.
+      if (activeBashApproval !== item) return;
       if (!res.ok) {
-        showToast(await res.text(), "error");
+        const errText = await res.text();
+        showToast(errText, "error");
+        // 404/409 means the approval already expired or was settled server-side;
+        // advance past it so the modal is never permanently wedged.
+        if (res.status === 404 || res.status === 409) {
+          advanceBashApproval();
+          return;
+        }
         bashApprovalPosting = false;
         setBashApprovalButtonsDisabled(false);
+        scheduleBashApprovalExpiry(item);
         return;
       }
     } catch (err) {
+      if (activeBashApproval !== item) return;
       reportError(err, "Bash 承認リクエスト");
       bashApprovalPosting = false;
       setBashApprovalButtonsDisabled(false);
+      scheduleBashApprovalExpiry(item);
       return;
     }
-    advanceBashApproval();
+    if (activeBashApproval === item) {
+      advanceBashApproval();
+    }
   }
 
   // A finished run (done/error/abort/stop/thread switch) must never leave a
   // stale approval dialog on screen.
   function clearBashApprovals() {
+    clearBashApprovalTimer();
     bashApprovalQueue.length = 0;
     activeBashApproval = null;
     bashApprovalPosting = false;
@@ -4433,7 +4489,11 @@
   }
   if (localEndpointInput) {
     localEndpointInput.addEventListener("input", () => {
-      modelDraft.endpoint = localEndpointInput.value.trim();
+      const nextEndpoint = localEndpointInput.value.trim();
+      if (modelDraft.endpoint !== nextEndpoint) {
+        modelDraft.endpoint = nextEndpoint;
+        delete liveModelsByProvider.custom;
+      }
     });
   }
   if (localCompatSelect) {

@@ -169,12 +169,15 @@ export function buildMcpToolName(serverName: string, toolName: string): string {
   return `${prefix}_${hash}`;
 }
 
+const MAX_SCHEMA_DEPTH = 16;
+const MAX_TOOLS_LIST_PAGES = 20;
+
 /**
  * Converts a subset of JSON Schema (as returned by MCP `tools/list`) into a
  * Zod schema compatible with Vercel AI SDK tool definitions.
  */
-export function jsonSchemaToZod(schema: unknown): z.ZodTypeAny {
-  if (!schema || typeof schema !== "object") {
+export function jsonSchemaToZod(schema: unknown, depth = 0): z.ZodTypeAny {
+  if (!schema || typeof schema !== "object" || depth >= MAX_SCHEMA_DEPTH) {
     return z.unknown();
   }
   const s = schema as Record<string, unknown>;
@@ -184,85 +187,97 @@ export function jsonSchemaToZod(schema: unknown): z.ZodTypeAny {
   let nullable = false;
 
   if (Array.isArray(s.anyOf) && s.anyOf.length > 0) {
-    const branches = s.anyOf.map((sub) => jsonSchemaToZod(sub));
+    const branches = s.anyOf.map((sub) => jsonSchemaToZod(sub, depth + 1));
     out =
       branches.length >= 2
         ? z.union(branches as [z.ZodTypeAny, z.ZodTypeAny, ...z.ZodTypeAny[]])
         : branches[0] ?? z.unknown();
   } else if (Array.isArray(s.oneOf) && s.oneOf.length > 0) {
-    const branches = s.oneOf.map((sub) => jsonSchemaToZod(sub));
+    const branches = s.oneOf.map((sub) => jsonSchemaToZod(sub, depth + 1));
     out =
       branches.length >= 2
         ? z.union(branches as [z.ZodTypeAny, z.ZodTypeAny, ...z.ZodTypeAny[]])
         : branches[0] ?? z.unknown();
   } else if (Array.isArray(s.enum) && s.enum.length > 0) {
-    const strings = s.enum.filter((v): v is string => typeof v === "string");
-    if (strings.length === s.enum.length && strings.length >= 1) {
-      out = z.enum(strings as [string, ...string[]]);
+    const hasNull = s.enum.includes(null);
+    const nonNull = s.enum.filter((v) => v !== null);
+    if (nonNull.length === 0 && hasNull) {
+      out = z.null();
     } else {
-      const literals = s.enum
-        .filter(
-          (v): v is string | number | boolean =>
-            typeof v === "string" || typeof v === "number" || typeof v === "boolean",
-        )
-        .map((v) => z.literal(v));
-      out =
-        literals.length >= 2
-          ? z.union(literals as [z.ZodLiteral<any>, z.ZodLiteral<any>, ...z.ZodLiteral<any>[]])
-          : literals.length === 1
-            ? literals[0]
-            : z.unknown();
+      const strings = nonNull.filter((v): v is string => typeof v === "string");
+      if (strings.length === nonNull.length && strings.length >= 1) {
+        out = z.enum(strings as [string, ...string[]]);
+      } else {
+        const literals = nonNull
+          .filter(
+            (v): v is string | number | boolean =>
+              typeof v === "string" || typeof v === "number" || typeof v === "boolean",
+          )
+          .map((v) => z.literal(v));
+        out =
+          literals.length >= 2
+            ? z.union(literals as [z.ZodLiteral<any>, z.ZodLiteral<any>, ...z.ZodLiteral<any>[]])
+            : literals.length === 1
+              ? literals[0]
+              : z.unknown();
+      }
+      if (hasNull) nullable = true;
     }
   } else {
-    if (Array.isArray(s.type) && s.type.includes("null")) {
-      nullable = true;
-    }
-    const rawType = Array.isArray(s.type)
-      ? s.type.find((t) => t !== "null")
-      : s.type;
+    const typeList = Array.isArray(s.type)
+      ? s.type.filter((t): t is string => typeof t === "string")
+      : typeof s.type === "string"
+        ? [s.type]
+        : [];
+    const hasNullType = typeList.includes("null");
+    const nonNullTypes = typeList.filter((t) => t !== "null");
 
-    switch (rawType) {
-      case "string":
-        out = z.string();
-        break;
-      case "number":
-        out = z.number();
-        break;
-      case "integer":
-        out = z.number().int();
-        break;
-      case "boolean":
-        out = z.boolean();
-        break;
-      case "array":
-        out = z.array(jsonSchemaToZod(s.items));
-        break;
-      case "object": {
-        const props =
-          s.properties && typeof s.properties === "object"
-            ? (s.properties as Record<string, unknown>)
-            : {};
-        const required = new Set(
-          Array.isArray(s.required)
-            ? s.required.filter((k): k is string => typeof k === "string")
-            : [],
-        );
-        const shape: Record<string, z.ZodTypeAny> = {};
-        for (const [key, propSchema] of Object.entries(props)) {
-          const propZod = jsonSchemaToZod(propSchema);
-          shape[key] = required.has(key) ? propZod : propZod.optional();
+    const buildSingleType = (rawType: string | undefined): z.ZodTypeAny => {
+      switch (rawType) {
+        case "string":
+          return z.string();
+        case "number":
+          return z.number();
+        case "integer":
+          return z.number().int();
+        case "boolean":
+          return z.boolean();
+        case "array":
+          return z.array(jsonSchemaToZod(s.items, depth + 1));
+        case "object": {
+          const props =
+            s.properties && typeof s.properties === "object"
+              ? (s.properties as Record<string, unknown>)
+              : {};
+          const required = new Set(
+            Array.isArray(s.required)
+              ? s.required.filter((k): k is string => typeof k === "string")
+              : [],
+          );
+          const shape: Record<string, z.ZodTypeAny> = {};
+          for (const [key, propSchema] of Object.entries(props)) {
+            const propZod = jsonSchemaToZod(propSchema, depth + 1);
+            shape[key] = required.has(key) ? propZod : propZod.optional();
+          }
+          const base = z.object(shape);
+          return s.additionalProperties === false ? base : base.passthrough();
         }
-        // Keep plain z.object without .passthrough() so Gemini-compatible
-        // endpoints never reject unexpected additionalProperties schemas.
-        out = z.object(shape);
-        break;
+        case "null":
+          return z.null();
+        default:
+          return z.unknown();
       }
-      case "null":
-        out = z.null();
-        break;
-      default:
-        out = z.unknown();
-        break;
+    };
+
+    if (nonNullTypes.length === 0 && hasNullType) {
+      out = z.null();
+    } else if (nonNullTypes.length > 1) {
+      const branches = nonNullTypes.map((t) => buildSingleType(t));
+      out = z.union(branches as [z.ZodTypeAny, z.ZodTypeAny, ...z.ZodTypeAny[]]);
+      if (hasNullType) nullable = true;
+    } else {
+      out = buildSingleType(nonNullTypes[0]);
+      if (hasNullType) nullable = true;
     }
   }
 
@@ -281,7 +296,7 @@ function topLevelInputSchema(schema: unknown): z.ZodTypeAny {
   ) {
     return jsonSchemaToZod({ ...(schema as Record<string, unknown>), type: "object" });
   }
-  return z.object({});
+  return z.object({}).passthrough();
 }
 
 function formatMcpCallResult(result: unknown): ToolExecutionResult {
@@ -344,7 +359,11 @@ export class McpStdioClient {
   private nextId = 1;
   private readonly pending = new Map<number, PendingRequest>();
   private stderrTail = "";
+  private started = false;
+  private dead = false;
   private closed = false;
+  private notifiedUnexpectedExit = false;
+  private exitReason: string | null = null;
   private cachedTools: McpToolDescriptor[] = [];
 
   constructor(
@@ -356,10 +375,30 @@ export class McpStdioClient {
     return this.cachedTools;
   }
 
+  isClosedOrDead(): boolean {
+    return (
+      this.closed ||
+      this.dead ||
+      !this.child ||
+      this.child.exitCode !== null ||
+      this.child.signalCode !== null
+    );
+  }
+
+  private notifyUnexpectedExitOnce(reason: string): void {
+    if (this.closed || this.notifiedUnexpectedExit) return;
+    this.notifiedUnexpectedExit = true;
+    this.onUnexpectedExit?.(reason);
+  }
+
   async connect(timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS): Promise<McpToolDescriptor[]> {
     if (this.closed) {
       throw new Error(`MCP client ${this.config.name} is already closed`);
     }
+    if (this.started) {
+      throw new Error(`MCP client ${this.config.name} connect() has already been called`);
+    }
+    this.started = true;
 
     const target = resolveMcpSpawnTarget(this.config.command, this.config.args);
     const useShell = target.shell;
@@ -404,22 +443,27 @@ export class McpStdioClient {
     };
 
     child.on("error", (err) => {
+      this.dead = true;
       const reason = `MCP server ${this.config.name} process error: ${err.message}`;
+      this.exitReason = reason;
       failAll(reason);
-      if (!this.closed) this.onUnexpectedExit?.(reason);
-    });
-
-    child.on("exit", (code, signal) => {
-      const detail = this.stderrTail.trim() ? ` (${this.stderrTail.trim()})` : "";
-      const reason = `MCP server ${this.config.name} exited (code=${code ?? "null"}, signal=${signal ?? "null"})${detail}`;
-      failAll(reason);
-      if (!this.closed) this.onUnexpectedExit?.(reason);
+      this.notifyUnexpectedExitOnce(reason);
     });
 
     if (!child.stdout || !child.stdin) {
       this.close();
       throw new Error(`MCP server ${this.config.name} missing stdio pipes`);
     }
+
+    // Prevent unhandled EPIPE/ERR_STREAM_DESTROYED crashes if the child closes
+    // its stdin while a JSON-RPC frame is written.
+    child.stdin.on("error", (err) => {
+      this.dead = true;
+      const reason = `MCP server ${this.config.name} stdin error: ${err.message}`;
+      this.exitReason = this.exitReason ?? reason;
+      failAll(this.exitReason);
+      this.notifyUnexpectedExitOnce(this.exitReason);
+    });
 
     this.rl = readline.createInterface({ input: child.stdout });
     this.rl.on("line", (line) => {
@@ -442,6 +486,9 @@ export class McpStdioClient {
                 id: msg.id,
                 error: { code: -32601, message: `Method not supported: ${msg.method}` },
               })}\n`,
+              () => {
+                // Async write errors are handled by the stdin 'error' listener.
+              },
             );
           } catch {
             // ignore
@@ -466,22 +513,62 @@ export class McpStdioClient {
       }
     });
 
+    // Wait for stdout/readline to finish draining before failing in-flight
+    // requests on child exit, so a response flushed right before exit still
+    // resolves cleanly.
+    this.rl.on("close", () => {
+      if (this.dead || this.exitReason) {
+        const reason = this.exitReason ?? `MCP server ${this.config.name} stdout closed`;
+        failAll(reason);
+        this.notifyUnexpectedExitOnce(reason);
+      }
+    });
+
+    child.on("exit", (code, signal) => {
+      this.dead = true;
+      const detail = this.stderrTail.trim() ? ` (${this.stderrTail.trim()})` : "";
+      const reason = `MCP server ${this.config.name} exited (code=${code ?? "null"}, signal=${signal ?? "null"})${detail}`;
+      this.exitReason = reason;
+      if (!this.rl) {
+        failAll(reason);
+        this.notifyUnexpectedExitOnce(reason);
+      }
+    });
+
     try {
       await this.request(
         "initialize",
         {
           protocolVersion: "2024-11-05",
           capabilities: {},
-          clientInfo: { name: "doppo-harness", version: "0.6.0" },
+          clientInfo: { name: "doppo-harness", version: "0.6.1" },
         },
         timeoutMs,
       );
       this.notify("notifications/initialized", {});
-      const listResult = (await this.request("tools/list", {}, timeoutMs)) as
-        | { tools?: unknown[] }
-        | undefined;
-      const rawTools = Array.isArray(listResult?.tools) ? listResult.tools : [];
-      this.cachedTools = rawTools
+
+      const allRawTools: unknown[] = [];
+      let cursor: string | undefined;
+      const seenCursors = new Set<string>();
+      for (let page = 0; page < MAX_TOOLS_LIST_PAGES; page++) {
+        const listResult = (await this.request(
+          "tools/list",
+          cursor ? { cursor } : {},
+          timeoutMs,
+        )) as { tools?: unknown[]; nextCursor?: unknown } | undefined;
+        if (Array.isArray(listResult?.tools)) {
+          allRawTools.push(...listResult.tools);
+        }
+        const nextCursor =
+          typeof listResult?.nextCursor === "string" && listResult.nextCursor.length > 0
+            ? listResult.nextCursor
+            : undefined;
+        if (!nextCursor || seenCursors.has(nextCursor)) break;
+        seenCursors.add(nextCursor);
+        cursor = nextCursor;
+      }
+
+      this.cachedTools = allRawTools
         .filter((t): t is Record<string, unknown> => Boolean(t) && typeof t === "object")
         .filter((t) => typeof t.name === "string" && t.name.trim().length > 0)
         .map((t) => ({
@@ -505,7 +592,7 @@ export class McpStdioClient {
     abortSignal?: AbortSignal,
     timeoutMs = DEFAULT_TOOL_CALL_TIMEOUT_MS,
   ): Promise<ToolExecutionResult> {
-    if (this.closed || !this.child || this.child.exitCode !== null) {
+    if (this.isClosedOrDead()) {
       return { ok: false, output: `ERROR: MCP server ${this.config.name} is not connected` };
     }
     if (abortSignal?.aborted) {
@@ -527,9 +614,15 @@ export class McpStdioClient {
   }
 
   private notify(method: string, params: Record<string, unknown>): void {
-    if (!this.child?.stdin || this.child.stdin.destroyed) return;
+    if (!this.child?.stdin || this.child.stdin.destroyed || this.dead) return;
     const payload = JSON.stringify({ jsonrpc: "2.0", method, params });
-    this.child.stdin.write(`${payload}\n`);
+    try {
+      this.child.stdin.write(`${payload}\n`, () => {
+        // Async write errors are handled by the stdin 'error' listener.
+      });
+    } catch {
+      // ignore synchronous write failure on closed pipe
+    }
   }
 
   private request(
@@ -539,7 +632,7 @@ export class McpStdioClient {
     abortSignal?: AbortSignal,
   ): Promise<unknown> {
     return new Promise((resolve, reject) => {
-      if (!this.child?.stdin || this.child.stdin.destroyed) {
+      if (this.isClosedOrDead() || !this.child?.stdin || this.child.stdin.destroyed) {
         reject(new Error(`MCP server ${this.config.name} stdin is closed`));
         return;
       }
@@ -552,21 +645,22 @@ export class McpStdioClient {
         }
       };
 
-      const timer = setTimeout(() => {
+      const failPending = (err: Error) => {
+        const entry = this.pending.get(id);
+        if (!entry) return;
+        clearTimeout(entry.timer);
         this.pending.delete(id);
-        cleanup();
-        reject(new Error(`MCP request ${method} timed out after ${timeoutMs}ms`));
+        entry.reject(err);
+      };
+
+      const timer = setTimeout(() => {
+        failPending(new Error(`MCP request ${method} timed out after ${timeoutMs}ms`));
       }, timeoutMs);
       timer.unref?.();
 
       if (abortSignal) {
         onAbort = () => {
-          const entry = this.pending.get(id);
-          if (!entry) return;
-          clearTimeout(entry.timer);
-          this.pending.delete(id);
-          cleanup();
-          reject(new Error(`MCP request ${method} aborted`));
+          failPending(new Error(`MCP request ${method} aborted`));
         };
         abortSignal.addEventListener("abort", onAbort, { once: true });
       }
@@ -585,12 +679,13 @@ export class McpStdioClient {
 
       const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params });
       try {
-        this.child.stdin.write(`${payload}\n`);
+        this.child.stdin.write(`${payload}\n`, (err) => {
+          if (err) {
+            failPending(err instanceof Error ? err : new Error(String(err)));
+          }
+        });
       } catch (err) {
-        clearTimeout(timer);
-        this.pending.delete(id);
-        cleanup();
-        reject(err instanceof Error ? err : new Error(String(err)));
+        failPending(err instanceof Error ? err : new Error(String(err)));
       }
     });
   }
@@ -627,6 +722,7 @@ interface ManagedServerEntry {
   state: McpServerState;
   client: McpStdioClient | null;
   connectPromise: Promise<void> | null;
+  descriptors: McpToolDescriptor[];
   tools: HarnessTool<unknown>[];
   error?: string;
 }
@@ -692,6 +788,7 @@ export class McpManager {
           state: "disabled",
           client: null,
           connectPromise: null,
+          descriptors: [],
           tools: [],
         });
         continue;
@@ -703,13 +800,16 @@ export class McpManager {
         state: "connecting",
         client: null,
         connectPromise: null,
+        descriptors: [],
         tools: [],
       };
       const client = new McpStdioClient(cfg, (reason) => {
         if (this.entries.get(cfg.name) !== entry) return;
         entry.state = "error";
         entry.error = reason;
+        entry.descriptors = [];
         entry.tools = [];
+        this.rebuildGlobalTools();
         this.onError?.(cfg.name, reason);
       });
       entry.client = client;
@@ -718,49 +818,89 @@ export class McpManager {
       entry.connectPromise = client
         .connect(this.connectTimeoutMs)
         .then((descriptors) => {
-          // Guard against stale promise if config changed while connecting.
-          if (this.entries.get(cfg.name) !== entry) {
+          // Guard against stale promise or a child that exited while resolving.
+          if (this.entries.get(cfg.name) !== entry || client.isClosedOrDead()) {
             client.close();
             return;
           }
           entry.state = "ready";
           entry.error = undefined;
-          const usedNames = new Set<string>();
-          entry.tools = descriptors
+          entry.descriptors = descriptors
             .slice()
-            .sort((a, b) => a.name.localeCompare(b.name))
-            .map((desc) => {
-              let registeredName = buildMcpToolName(cfg.name, desc.name);
-              if (usedNames.has(registeredName)) {
-                const hash = crypto
-                  .createHash("sha256")
-                  .update(`${cfg.name}\0${desc.name}\0${usedNames.size}`)
-                  .digest("hex")
-                  .slice(0, 6);
-                registeredName = `${registeredName.slice(0, MAX_TOOL_NAME_LEN - 7)}_${hash}`;
-              }
-              usedNames.add(registeredName);
-              const toolDesc = desc.description
-                ? `[MCP:${cfg.name}] ${desc.description}`
-                : `[MCP:${cfg.name}] ${desc.name}`;
-              return {
-                name: registeredName,
-                description: toolDesc,
-                inputSchema: topLevelInputSchema(desc.inputSchema),
-                async execute(args, ctx) {
-                  return client.callTool(desc.name, args, ctx.abortSignal);
-                },
-              } satisfies HarnessTool<unknown>;
-            });
+            .sort((a, b) => a.name.localeCompare(b.name));
+          this.rebuildGlobalTools();
         })
         .catch((err) => {
+          client.close();
           if (this.entries.get(cfg.name) !== entry) return;
           const msg = err instanceof Error ? err.message : String(err);
           entry.state = "error";
           entry.error = msg;
+          entry.descriptors = [];
           entry.tools = [];
+          this.rebuildGlobalTools();
           this.onError?.(cfg.name, msg);
         });
+    }
+    this.rebuildGlobalTools();
+  }
+
+  /**
+   * Rebuilds registered tool objects across all ready servers with global
+   * collision disambiguation so two servers (e.g. `a_b`+`c` and `a`+`b_c`)
+   * never silently shadow each other in the shared ToolRegistry.
+   */
+  private rebuildGlobalTools(): void {
+    const sortedNames = Array.from(this.entries.keys()).sort();
+    const baseCounts = new Map<string, number>();
+
+    for (const name of sortedNames) {
+      const entry = this.entries.get(name);
+      if (!entry || entry.state !== "ready") continue;
+      for (const desc of entry.descriptors) {
+        const base = buildMcpToolName(entry.config.name, desc.name);
+        baseCounts.set(base, (baseCounts.get(base) ?? 0) + 1);
+      }
+    }
+
+    const usedNames = new Set<string>();
+    for (const name of sortedNames) {
+      const entry = this.entries.get(name);
+      if (!entry) continue;
+      if (entry.state !== "ready" || !entry.client) {
+        entry.tools = [];
+        continue;
+      }
+      const client = entry.client;
+      const serverName = entry.config.name;
+      entry.tools = entry.descriptors.map((desc) => {
+        const base = buildMcpToolName(serverName, desc.name);
+        let registeredName = base;
+        if ((baseCounts.get(base) ?? 0) > 1 || usedNames.has(registeredName)) {
+          let attempt = 0;
+          do {
+            const hash = crypto
+              .createHash("sha256")
+              .update(`${serverName}\0${desc.name}\0${attempt}`)
+              .digest("hex")
+              .slice(0, 6);
+            registeredName = `${base.slice(0, MAX_TOOL_NAME_LEN - 7).replace(/_+$/, "")}_${hash}`;
+            attempt += 1;
+          } while (usedNames.has(registeredName));
+        }
+        usedNames.add(registeredName);
+        const toolDesc = desc.description
+          ? `[MCP:${serverName}] ${desc.description}`
+          : `[MCP:${serverName}] ${desc.name}`;
+        return {
+          name: registeredName,
+          description: toolDesc,
+          inputSchema: topLevelInputSchema(desc.inputSchema),
+          async execute(args, ctx) {
+            return client.callTool(desc.name, args, ctx.abortSignal);
+          },
+        } satisfies HarnessTool<unknown>;
+      });
     }
   }
 

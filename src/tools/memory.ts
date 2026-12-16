@@ -72,8 +72,9 @@ export function createWriteMemoryTool(): HarnessTool<WriteMemoryInput> {
     async execute(args, ctx) {
       const store = storeOf(ctx);
       if (!store) return { ok: false, output: NO_STORE };
-      const current = store.read(ctx.rootDir);
-      const applied = store.applyWrite(current, {
+      const existing = store.readStrict(ctx.rootDir);
+      if (!existing.ok) return { ok: false, output: existing.error };
+      const applied = store.applyWrite(existing.content, {
         mode: args.mode,
         section: args.section,
         content: args.content,

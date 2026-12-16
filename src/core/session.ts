@@ -1,12 +1,13 @@
 import path from "node:path";
-import type {
-  ActiveSkill,
-  CircuitState,
-  FileChangeRecord,
-  Msg,
-  RuntimeContext,
-  SessionState,
-  TurnUsage,
+import {
+  sanitizeTurnUsage,
+  type ActiveSkill,
+  type CircuitState,
+  type FileChangeRecord,
+  type Msg,
+  type RuntimeContext,
+  type SessionState,
+  type TurnUsage,
 } from "./types.js";
 import {
   applyGoalPatch,
@@ -173,21 +174,20 @@ export class Session implements SessionState {
 
   /**
    * Applies a goal patch from either side of the system (agent tool or human
-   * API). `applyGoalPatch` understands both snake-case agent keys and camelCase
-   * `GoalState` keys and runs the completion guard; a full `tasks` array
-   * replacement (human API) is merged on top. Returns the resulting state.
+   * API). When a full `tasks` array replacement is included, it is applied
+   * BEFORE `applyGoalPatch` runs the completion guard so setting `status:"done"`
+   * alongside open tasks cannot bypass the guard.
    */
   setGoalState(patch: AgentGoalPatch | Partial<GoalState>): {
     state: GoalState;
     warnings: string[];
   } {
-    const result = applyGoalPatch(this.goal, patch as AgentGoalPatch);
-    let next = result.state;
     const tasks = (patch as Partial<GoalState>).tasks;
-    if (Array.isArray(tasks)) {
-      next = normalizeGoalState({ ...next, tasks });
-    }
-    this.goal = next;
+    const base = Array.isArray(tasks)
+      ? normalizeGoalState({ ...this.goal, tasks })
+      : this.goal;
+    const result = applyGoalPatch(base, patch as AgentGoalPatch);
+    this.goal = result.state;
     return { state: this.goal, warnings: result.warnings };
   }
 
@@ -200,16 +200,14 @@ export class Session implements SessionState {
   }
 
   addUsage(delta: TurnUsage): TurnUsage {
-    const inputTokens = delta.inputTokens ?? 0;
-    const outputTokens = delta.outputTokens ?? 0;
-    const totalTokens = delta.totalTokens ?? inputTokens + outputTokens;
+    const safeAcc = sanitizeTurnUsage(this.totalUsage);
+    const safeDelta = sanitizeTurnUsage(delta);
     this.totalUsage = {
-      inputTokens: this.totalUsage.inputTokens + inputTokens,
-      outputTokens: this.totalUsage.outputTokens + outputTokens,
-      totalTokens: this.totalUsage.totalTokens + totalTokens,
+      inputTokens: safeAcc.inputTokens + safeDelta.inputTokens,
+      outputTokens: safeAcc.outputTokens + safeDelta.outputTokens,
+      totalTokens: safeAcc.totalTokens + safeDelta.totalTokens,
       cachedInputTokens:
-        (this.totalUsage.cachedInputTokens ?? 0) +
-        (delta.cachedInputTokens ?? 0),
+        (safeAcc.cachedInputTokens ?? 0) + (safeDelta.cachedInputTokens ?? 0),
     };
     return this.totalUsage;
   }

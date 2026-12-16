@@ -3,21 +3,29 @@ import { normalizeFsPath } from "../tools/safety/path-utils.js";
 import { canonicalizeArgs } from "./circuit-breaker.js";
 
 /**
- * Tools whose identical re-invocation can never be safely collapsed, because the
- * result depends on state the agent may have changed since.
+ * Explicit allowlist of pure workspace/index read-only tools whose identical
+ * re-invocation within the recent window can be collapsed safely. Any tool not
+ * listed here (bash, file writers, background process tools, read_process_output,
+ * read_url, read_memory, MCP tools, etc.) is never deduplicated.
  */
-const NON_DEDUPABLE_TOOLS = new Set([
-  "bash",
-  "edit_file",
-  "write_file",
-  "apply_patch",
-  "update_scratchpad",
-  "spawn_subagent",
-  "write_memory",
-  "update_goal_state",
-  // `read_memory` reads persisted state that `write_memory` can change mid-run;
-  // collapsing a repeat read to "identical to earlier" would hide fresh content.
-  "read_memory",
+const DEDUPABLE_READ_TOOLS = new Set([
+  "read_file",
+  "read_files",
+  "file_outline",
+  "read_image",
+  "find_files",
+  "grep_search",
+  "list_dir",
+  "repo_overview",
+  "read_skill",
+  "search_mcp_tools",
+]);
+
+const FILE_SCOPED_READ_TOOLS = new Set([
+  "read_file",
+  "read_files",
+  "file_outline",
+  "read_image",
 ]);
 
 const DIRECTORY_SCOPED_TOOLS = new Set([
@@ -72,7 +80,13 @@ export class ToolCallDeduplicator {
   private extractReadPaths(toolName: string, args: unknown): string[] {
     if (!args || typeof args !== "object") return [];
     const record = args as Record<string, unknown>;
-    if (toolName === "read_file" && typeof record.path === "string" && record.path.trim()) {
+    if (
+      (toolName === "read_file" ||
+        toolName === "file_outline" ||
+        toolName === "read_image") &&
+      typeof record.path === "string" &&
+      record.path.trim()
+    ) {
       return [this.normalizePath(record.path)];
     }
     if (toolName === "read_files" && Array.isArray(record.paths)) {
@@ -84,11 +98,21 @@ export class ToolCallDeduplicator {
   }
 
   private extractMutatedPaths(toolName: string, args: unknown): Set<string> | null {
-    if (toolName === "bash" || !args || typeof args !== "object") {
+    if (
+      (toolName !== "edit_file" &&
+        toolName !== "write_file" &&
+        toolName !== "apply_patch") ||
+      !args ||
+      typeof args !== "object"
+    ) {
       return null;
     }
     const record = args as Record<string, unknown>;
-    if (typeof record.path === "string" && record.path.trim()) {
+    if (
+      (toolName === "edit_file" || toolName === "write_file") &&
+      typeof record.path === "string" &&
+      record.path.trim()
+    ) {
       return new Set([this.normalizePath(record.path)]);
     }
     if (toolName === "apply_patch" && Array.isArray(record.edits) && record.edits.length > 0) {
@@ -110,7 +134,7 @@ export class ToolCallDeduplicator {
   }
 
   findDuplicate(toolName: string, args: unknown, currentTurn: number): DedupLookup {
-    if (NON_DEDUPABLE_TOOLS.has(toolName)) {
+    if (!DEDUPABLE_READ_TOOLS.has(toolName)) {
       return { duplicate: false, turn: -1 };
     }
     const hit = this.seen.get(this.key(toolName, args));
@@ -124,7 +148,7 @@ export class ToolCallDeduplicator {
   }
 
   record(toolName: string, args: unknown, turn: number): void {
-    if (NON_DEDUPABLE_TOOLS.has(toolName)) return;
+    if (!DEDUPABLE_READ_TOOLS.has(toolName)) return;
     this.seen.set(this.key(toolName, args), {
       toolName,
       turn,
@@ -134,9 +158,10 @@ export class ToolCallDeduplicator {
 
   /**
    * Drops cached results a mutation may have invalidated. A write to known
-   * path(s) clears matching `read_file` / `read_files` entries plus any
-   * directory-wide searches (`find_files` / `grep_search` / `list_dir` /
-   * `repo_overview`); an opaque mutation (bash, unparsable args) clears
+   * path(s) clears matching file-read entries (`read_file` / `read_files` /
+   * `file_outline` / `read_image`) plus any directory-wide searches
+   * (`find_files` / `grep_search` / `list_dir` / `repo_overview`); an opaque
+   * mutation (bash, background processes, MCP tools, unparsable args) clears
    * everything, since its scope is unknown.
    */
   recordMutation(toolName: string, args: unknown, _turn: number): void {
@@ -147,8 +172,8 @@ export class ToolCallDeduplicator {
     }
 
     for (const [key, entry] of this.seen.entries()) {
-      if (entry.toolName === "read_file" || entry.toolName === "read_files") {
-        if (entry.paths.some((p) => mutatedPaths.has(p))) {
+      if (FILE_SCOPED_READ_TOOLS.has(entry.toolName)) {
+        if (entry.paths.length === 0 || entry.paths.some((p) => mutatedPaths.has(p))) {
           this.seen.delete(key);
         }
       } else if (DIRECTORY_SCOPED_TOOLS.has(entry.toolName)) {

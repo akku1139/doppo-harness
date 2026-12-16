@@ -2,7 +2,12 @@ import { findRecentTurnsSplitIndex } from "./session.js";
 import { sanitizeToolPairing } from "./message-integrity.js";
 import { buildGoalContextBlock } from "./goal-store.js";
 import { summarizeMemory } from "./memory-store.js";
-import type { ContextProvider, Msg, SessionState } from "./types.js";
+import {
+  markEphemeralContextMessage,
+  type ContextProvider,
+  type Msg,
+  type SessionState,
+} from "./types.js";
 
 export const DEFAULT_MAX_OUTPUT_CHARS = 16_000;
 
@@ -28,6 +33,8 @@ function estimateStringTokens(text: string): number {
   return Math.ceil(tokens);
 }
 
+const IMAGE_TOKENS_ESTIMATE = 1_000;
+
 /**
  * Fast, deterministic token estimator for mixed Japanese/code conversations.
  */
@@ -40,17 +47,26 @@ export function estimateTokens(
     total += 4; // per-message framing overhead
     switch (m.role) {
       case "system":
+        total += estimateStringTokens(m.content);
+        break;
       case "user":
         total += estimateStringTokens(m.content);
+        if (m.images && m.images.length > 0) {
+          total += m.images.length * IMAGE_TOKENS_ESTIMATE;
+        }
         break;
       case "assistant":
         if (m.content) total += estimateStringTokens(m.content);
+        if (m.reasoning) total += estimateStringTokens(m.reasoning);
         for (const c of m.calls) {
           total += estimateStringTokens(c.name) + estimateStringTokens(c.arguments);
         }
         break;
       case "tool":
         total += estimateStringTokens(m.name) + estimateStringTokens(m.output);
+        if (m.images && m.images.length > 0) {
+          total += m.images.length * IMAGE_TOKENS_ESTIMATE;
+        }
         break;
     }
   }
@@ -165,7 +181,11 @@ export function buildCompactionUserPrompt(
   for (const m of olderMessages) {
     if (m.role === "user") {
       const { text } = truncateHeadTail(m.content, 2_000);
-      lines.push(`USER: ${text}`);
+      const imgSuffix =
+        m.images && m.images.length > 0
+          ? ` [添付画像: ${m.images.map((img) => img.label || img.mediaType).join(", ")}]`
+          : "";
+      lines.push(`USER: ${text}${imgSuffix}`);
     } else if (m.role === "assistant") {
       const body = m.content ? truncateHeadTail(m.content, 2_000).text : "";
       const calls =
@@ -175,7 +195,11 @@ export function buildCompactionUserPrompt(
       lines.push(`ASSISTANT: ${body}${calls}`);
     } else if (m.role === "tool") {
       const { text } = truncateHeadTail(m.output, 1_200);
-      lines.push(`TOOL (${m.name}): ${text}`);
+      const imgSuffix =
+        m.images && m.images.length > 0
+          ? ` [添付画像: ${m.images.map((img) => img.label || img.mediaType).join(", ")}]`
+          : "";
+      lines.push(`TOOL (${m.name}): ${text}${imgSuffix}`);
     }
   }
 
@@ -205,8 +229,13 @@ export function truncateHeadTail(
   const omitted = chars.length - limit;
   const head = chars.slice(0, headLen).join("");
   const tail = chars.slice(chars.length - tailLen).join("");
+  const formatted = `${head}\n…(${omitted} 文字省略)…\n${tail}`;
+  // Never grow the string when limit is too small for the omission marker.
+  if (Array.from(formatted).length >= chars.length) {
+    return { text: chars.slice(0, limit).join(""), truncated: true };
+  }
   return {
-    text: `${head}\n…(${omitted} 文字省略)…\n${tail}`,
+    text: formatted,
     truncated: true,
   };
 }
@@ -361,10 +390,12 @@ export class ContextManager {
       .filter((v): v is string => typeof v === "string" && v.trim().length > 0);
 
     if (injectedBlocks.length > 0 && messages.length > 0) {
-      messages.push({
-        role: "user",
-        content: injectedBlocks.join("\n\n"),
-      });
+      messages.push(
+        markEphemeralContextMessage({
+          role: "user",
+          content: injectedBlocks.join("\n\n"),
+        }),
+      );
     }
 
     return {

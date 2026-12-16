@@ -48,8 +48,6 @@ export function createReadFileTool(): HarnessTool<ReadFileInput> {
         };
       }
 
-      ctx.session.markRead(normalizeFsPath(src));
-
       // Strip a leading UTF-8 BOM so it never shows up as part of line 1 and the
       // agent can target the first line without the invisible \uFEFF prefix.
       const raw = buf.toString("utf8").replace(/^\uFEFF/, "");
@@ -60,6 +58,7 @@ export function createReadFileTool(): HarnessTool<ReadFileInput> {
 
       const total = lines.length;
       if (total === 0) {
+        ctx.session.markRead(normalizeFsPath(src));
         return { ok: true, output: "(empty file)" };
       }
 
@@ -71,6 +70,8 @@ export function createReadFileTool(): HarnessTool<ReadFileInput> {
           output: `(file has ${total} line${total === 1 ? "" : "s"}; offset ${offset} is past the end)`,
         };
       }
+
+      ctx.session.markRead(normalizeFsPath(src));
 
       const maxLines = args.limit ?? DEFAULT_MAX_LINES;
       const endIndex = Math.min(total, startIndex + maxLines);

@@ -45,9 +45,23 @@ export function sanitizeToolPairing(
       continue;
     }
 
-    out.push(m);
+    // Deduplicate duplicate call IDs within a single assistant block so providers
+    // never reject duplicate `tool_call_id` entries.
+    const seenCallIds = new Set<string>();
+    const uniqueCalls: typeof m.calls = [];
+    for (const call of m.calls) {
+      if (seenCallIds.has(call.id)) {
+        repaired += 1;
+        continue;
+      }
+      seenCallIds.add(call.id);
+      uniqueCalls.push(call);
+    }
+    const assistantMsg =
+      uniqueCalls.length === m.calls.length ? m : { ...m, calls: uniqueCalls };
+    out.push(assistantMsg);
 
-    const wanted = new Set(m.calls.map((c) => c.id));
+    const wanted = seenCallIds;
     const found = new Map<string, Msg>();
     const between: Msg[] = [];
 
@@ -62,7 +76,7 @@ export function sanitizeToolPairing(
       j += 1;
     }
 
-    for (const call of m.calls) {
+    for (const call of uniqueCalls) {
       const hit = found.get(call.id);
       if (hit) {
         out.push(hit);

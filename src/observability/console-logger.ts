@@ -71,15 +71,92 @@ function formatTokens(n: number | undefined): string {
   return Number(n ?? 0).toLocaleString("en-US");
 }
 
-// ANSI CSI/OSC escapes and C0/C1 control characters (except \t, \n, \r, which
-// the whitespace collapsing below normalizes) can corrupt or inject into a
-// terminal, so they are stripped before anything reaches the console.
-const ANSI_ESCAPE_RE =
-  /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007]*(?:\u0007|\u001b\\))/g;
+// Linear-time stripper for ANSI CSI/OSC escapes and C0/C1 control characters
+// (except \t, \n, \r, which whitespace normalization handles). Avoids regex
+// backtracking on adversarial inputs containing many unclosed `\u001b]` prefixes.
 const CONTROL_CHARS_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g;
 
-function stripTerminalEscapes(text: string): string {
-  return text.replace(ANSI_ESCAPE_RE, "").replace(CONTROL_CHARS_RE, "");
+export function stripTerminalEscapes(text: string): string {
+  if (!text.includes("\u001b")) {
+    return text.replace(CONTROL_CHARS_RE, "");
+  }
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text.charCodeAt(i) !== 0x1b) {
+      const nextEsc = text.indexOf("\u001b", i);
+      if (nextEsc === -1) {
+        out += text.slice(i);
+        break;
+      }
+      out += text.slice(i, nextEsc);
+      i = nextEsc;
+      continue;
+    }
+
+    const next = text.charCodeAt(i + 1);
+    if (next === 0x5b /* '[' CSI */) {
+      let j = i + 2;
+      while (j < text.length) {
+        const c = text.charCodeAt(j);
+        if (c >= 0x30 && c <= 0x3f) {
+          j += 1;
+        } else {
+          break;
+        }
+      }
+      while (j < text.length) {
+        const c = text.charCodeAt(j);
+        if (c >= 0x20 && c <= 0x2f) {
+          j += 1;
+        } else {
+          break;
+        }
+      }
+      if (j < text.length) {
+        const final = text.charCodeAt(j);
+        if (final >= 0x40 && final <= 0x7e) {
+          i = j + 1;
+          continue;
+        }
+      }
+      // Unterminated CSI: drop ESC and continue linearly.
+      i += 1;
+      continue;
+    }
+
+    if (next === 0x5d /* ']' OSC */) {
+      let j = i + 2;
+      let terminated = false;
+      while (j < text.length) {
+        const c = text.charCodeAt(j);
+        if (c === 0x07 /* BEL */) {
+          i = j + 1;
+          terminated = true;
+          break;
+        }
+        if (c === 0x1b && j + 1 < text.length && text.charCodeAt(j + 1) === 0x5c /* ST '\' */) {
+          i = j + 2;
+          terminated = true;
+          break;
+        }
+        // Stop scanning if another ESC starts a new sequence instead of rescanning quadratically.
+        if (c === 0x1b) {
+          break;
+        }
+        j += 1;
+      }
+      if (!terminated) {
+        // Drop the unclosed ESC] header and advance to where the scan stopped.
+        i = j;
+      }
+      continue;
+    }
+
+    // Drop stray ESC.
+    i += 1;
+  }
+  return out.replace(CONTROL_CHARS_RE, "");
 }
 
 /** Collapses whitespace and caps a one-line preview for console output. */

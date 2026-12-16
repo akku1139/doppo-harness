@@ -153,11 +153,12 @@ export function startServer(options: StartServerOptions): Promise<StartedServer>
           url: formatServerUrl(hostname, info.port),
           port: info.port,
           hostname,
-          close: () =>
-            new Promise<void>((done) => {
-              state.mcp.closeAll();
+          close: async () => {
+            await state.shutdown();
+            await new Promise<void>((done) => {
               server.close(() => done());
-            }),
+            });
+          },
         });
       });
     } catch (err) {

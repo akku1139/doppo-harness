@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import { z } from "zod";
 import type { HarnessTool } from "./registry.js";
 import { needsBashApproval } from "./safety/bash-approval.js";
@@ -118,10 +119,16 @@ export function buildChildEnv(
 function killProcessTree(pid: number | undefined): void {
   if (!pid) return;
   if (process.platform === "win32") {
-    spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
-      stdio: "ignore",
-      windowsHide: true,
-    });
+    try {
+      const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      killer.on("error", () => undefined);
+      killer.unref();
+    } catch {
+      // ignore
+    }
   } else {
     try {
       process.kill(-pid, "SIGKILL");
@@ -299,24 +306,35 @@ export function createBashTool(
           });
         }, timeoutMs);
 
-        child.stdout.on("data", (chunk: Buffer) => {
-          const text = chunk.toString("utf8");
+        const stdoutDecoder = new StringDecoder("utf8");
+        const stderrDecoder = new StringDecoder("utf8");
+        const appendStdout = (text: string) => {
+          if (!text) return;
           stdoutTotal += countCodePoints(text);
           const buffered = appendBounded(stdout, text);
           stdout = buffered.text;
           if (buffered.trimmed) stdoutTruncated = true;
-        });
-        child.stderr.on("data", (chunk: Buffer) => {
-          const text = chunk.toString("utf8");
+        };
+        const appendStderr = (text: string) => {
+          if (!text) return;
           stderrTotal += countCodePoints(text);
           const buffered = appendBounded(stderr, text);
           stderr = buffered.text;
           if (buffered.trimmed) stderrTruncated = true;
+        };
+
+        child.stdout.on("data", (chunk: Buffer) => {
+          appendStdout(stdoutDecoder.write(chunk));
+        });
+        child.stderr.on("data", (chunk: Buffer) => {
+          appendStderr(stderrDecoder.write(chunk));
         });
         child.on("error", (err) => {
           finish({ ok: false, output: `ERROR: bash: ${err.message}` });
         });
         child.on("close", (code) => {
+          appendStdout(stdoutDecoder.end());
+          appendStderr(stderrDecoder.end());
           if (settledReason) {
             finish(settledReason);
             return;

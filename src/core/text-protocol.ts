@@ -112,6 +112,51 @@ function parseDsmlToolCalls(text: string, startIndex: number): ToolCall[] {
 }
 
 /**
+ * Finds the matching `</tool_use>` for a JSON object starting at `afterOpen`,
+ * ignoring literal `</tool_use>` substrings embedded inside JSON string values.
+ * Returns `-1` if the block does not start with a balanced JSON object followed
+ * by `</tool_use>`.
+ */
+function findJsonAwareCloseTag(text: string, afterOpen: number): number {
+  let i = afterOpen;
+  while (i < text.length && /\s/.test(text[i]!)) i += 1;
+  if (i >= text.length || text[i] !== "{") return -1;
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        let j = i + 1;
+        while (j < text.length && /\s/.test(text[j]!)) j += 1;
+        if (text.startsWith(CLOSE_TAG, j)) {
+          return j;
+        }
+        return -1;
+      }
+    }
+  }
+  return -1;
+}
+
+/**
  * Extracts `<tool_use>...</tool_use>` blocks (and falls back to DeepSeek DSML
  * invoke blocks) while reporting malformed JSON blocks instead of silently dropping them.
  */
@@ -127,7 +172,8 @@ export function parseTextToolCallsDetailed(text: string): ParsedTextCalls {
     const start = text.indexOf(OPEN_TAG, cursor);
     if (start === -1) break;
     const afterOpen = start + OPEN_TAG.length;
-    const end = text.indexOf(CLOSE_TAG, afterOpen);
+    const jsonEnd = findJsonAwareCloseTag(text, afterOpen);
+    const end = jsonEnd !== -1 ? jsonEnd : text.indexOf(CLOSE_TAG, afterOpen);
     if (end === -1) break;
 
     const result = parseCallBlock(text.slice(afterOpen, end), blockIndex);
@@ -152,8 +198,11 @@ export function parseTextToolCallsDetailed(text: string): ParsedTextCalls {
     cursor = end + CLOSE_TAG.length;
   }
 
-  if (calls.length === 0 && errors.length === 0 && /[｜|]DSML[｜|]/.test(text)) {
-    return { calls: parseDsmlToolCalls(text, 0), errors: [] };
+  if (calls.length === 0 && /[｜|]DSML[｜|]/.test(text)) {
+    const dsmlCalls = parseDsmlToolCalls(text, 0);
+    if (dsmlCalls.length > 0) {
+      return { calls: dsmlCalls, errors };
+    }
   }
 
   return { calls, errors };

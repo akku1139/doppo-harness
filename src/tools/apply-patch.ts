@@ -160,57 +160,64 @@ export function createApplyPatchTool(): HarnessTool<ApplyPatchInput> {
         write.backupPath = await createBackup(write.state.target, ctx.rootDir);
       }
 
-      // Phase 3: write changed files; roll back the whole batch on any failure.
+      const rollbackWrites = async (targets: readonly PreparedWrite[]): Promise<string[]> => {
+        const failures: string[] = [];
+        for (const w of targets) {
+          try {
+            await restoreBackup(w.backupPath, w.state.target);
+          } catch (restoreErr) {
+            const detail =
+              restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
+            failures.push(`${w.state.target}: ${detail}`);
+          }
+        }
+        return failures;
+      };
+
+      const rollbackNote = (failures: string[]): string =>
+        failures.length === 0
+          ? "rolled back all files"
+          : `rollback incomplete for ${failures.length} file(s): ${failures.join("; ")}`;
+
+      // Phase 3: write changed files; roll back every attempted file on failure.
+      const attempted: PreparedWrite[] = [];
       const written: PreparedWrite[] = [];
       for (const write of writes) {
+        attempted.push(write);
         try {
           await fs.writeFile(write.state.target, write.updated, "utf8");
           written.push(write);
         } catch (err) {
-          // A failed write may have truncated the target, so restore every
-          // touched file (not just the ones that completed) from its backup.
-          for (const w of writes) {
-            await restoreBackup(w.backupPath, w.state.target).catch(
-              () => undefined,
-            );
-          }
+          const rollbackFailures = await rollbackWrites(attempted);
           const msg = err instanceof Error ? err.message : String(err);
           return {
             ok: false,
-            output: `ERROR: write failed (rolled back all files): ${msg}`,
+            output: `ERROR: write failed (${rollbackNote(rollbackFailures)}): ${msg}`,
           };
         }
       }
 
       // Re-run the syntax check against what actually landed on disk; a failure
       // here (e.g. encoding surprise, or the file vanished mid-verify) rolls
-      // every file back.
+      // every written file back.
       for (const write of written) {
         let onDisk: string;
         try {
           onDisk = await fs.readFile(write.state.target, "utf8");
         } catch (err) {
-          for (const w of writes) {
-            await restoreBackup(w.backupPath, w.state.target).catch(
-              () => undefined,
-            );
-          }
+          const rollbackFailures = await rollbackWrites(written);
           const msg = err instanceof Error ? err.message : String(err);
           return {
             ok: false,
-            output: `ERROR: verify failed after write (rolled back all files): ${msg}`,
+            output: `ERROR: verify failed after write (${rollbackNote(rollbackFailures)}): ${msg}`,
           };
         }
         const syntax = checkSyntax(write.state.target, onDisk);
         if (!syntax.ok) {
-          for (const w of writes) {
-            await restoreBackup(w.backupPath, w.state.target).catch(
-              () => undefined,
-            );
-          }
+          const rollbackFailures = await rollbackWrites(written);
           return {
             ok: false,
-            output: `ERROR: syntax check failed after write (rolled back all files): ${syntax.error}`,
+            output: `ERROR: syntax check failed after write (${rollbackNote(rollbackFailures)}): ${syntax.error}`,
           };
         }
       }

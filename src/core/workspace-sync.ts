@@ -193,6 +193,59 @@ function lstatOrNull(target: string): fs.Stats | null {
   }
 }
 
+/**
+ * True only when `dir` is a directory containing no files, no symlinks, and no
+ * excluded entries (such as `.git` or `*.log`) anywhere beneath it. Used to
+ * ensure a dir->file replacement never silently destroys unselected, conflicted,
+ * excluded, or symlinked content.
+ */
+function isSafeEmptyDirTree(dir: string): boolean {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) return false;
+    if (isExcludedName(entry.name)) return false;
+    if (entry.isDirectory()) {
+      if (!isSafeEmptyDirTree(path.join(dir, entry.name))) return false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+const CASE_INSENSITIVE_FS =
+  process.platform === "win32" || process.platform === "darwin";
+
+/**
+ * Checks whether a different-case sibling already exists at `targetAbs` on a
+ * case-insensitive filesystem (e.g. Source has `a.ts` when writing `A.ts`).
+ */
+function hasCaseConflictInDir(rootDir: string, relPosix: string): boolean {
+  if (!CASE_INSENSITIVE_FS) return false;
+  const parts = relPosix.split("/");
+  let current = path.resolve(rootDir);
+  for (let i = 0; i < parts.length; i++) {
+    const segment = parts[i]!;
+    let names: string[];
+    try {
+      names = fs.readdirSync(current);
+    } catch {
+      return false;
+    }
+    const lower = segment.toLowerCase();
+    const match = names.find((n) => n.toLowerCase() === lower);
+    if (!match) return false;
+    if (match !== segment) return true;
+    current = path.join(current, match);
+  }
+  return false;
+}
+
 export function sha256File(absPath: string): string {
   return crypto.createHash("sha256").update(fs.readFileSync(absPath)).digest("hex");
 }
@@ -593,8 +646,9 @@ export class WorkspaceSync {
 
   private selectChanges(paths?: readonly string[]): PendingChange[] {
     // Diffs are irrelevant for accept/reject; skip the O(n*m) LCS work.
+    if (paths !== undefined && paths.length === 0) return [];
     const changes = this.getChanges({ includeDiff: false });
-    if (!paths || paths.length === 0) return changes;
+    if (paths === undefined) return changes;
     const wanted = new Set(paths);
     return changes.filter((c) => wanted.has(c.path));
   }
@@ -620,7 +674,28 @@ export class WorkspaceSync {
         ],
       };
     }
-    for (const change of this.selectChanges(paths)) {
+    if (!this.sourceExists()) {
+      return {
+        changed,
+        conflicts: [
+          {
+            path: ".",
+            reason: "source directory is missing; refusing to apply changes",
+          },
+        ],
+      };
+    }
+    const selected = this.selectChanges(paths);
+    // Process deletions BEFORE additions/modifications so:
+    //  1. Case-only renames (`a.ts` -> `A.ts`) on case-insensitive filesystems
+    //     delete the old entry before creating the new casing (preventing data loss).
+    //  2. Dir->File and File->Dir replacements cleanly remove selected children
+    //     first, leaving behind only unselected/excluded/conflicted entries.
+    const ordered = [
+      ...selected.filter((c) => c.status === "deleted"),
+      ...selected.filter((c) => c.status !== "deleted"),
+    ];
+    for (const change of ordered) {
       if (change.conflict) {
         conflicts.push({
           path: change.path,
@@ -638,6 +713,14 @@ export class WorkspaceSync {
         });
         continue;
       }
+      // Never treat a staging symlink as a real file or clean deletion.
+      if (hasSymlinkOnPath(this.stagingDir, dstAbs)) {
+        conflicts.push({
+          path: change.path,
+          reason: "refusing to sync a symlink/junction from staging",
+        });
+        continue;
+      }
       try {
         if (change.status === "deleted") {
           fs.rmSync(srcAbs, { force: true });
@@ -646,11 +729,26 @@ export class WorkspaceSync {
           // behind in Source; prune them so accept truly mirrors staging.
           pruneEmptyDirs(path.dirname(srcAbs), this.sourceDir);
         } else {
+          if (change.status === "added" && hasCaseConflictInDir(this.sourceDir, change.path)) {
+            conflicts.push({
+              path: change.path,
+              reason: "case-conflicting file already exists in source; refusing to overwrite",
+            });
+            continue;
+          }
           // The staging side may be a file where Source still has a directory
-          // (file <-> directory type change). A plain copyFile would fail with
-          // EISDIR, so drop the stale directory tree first.
+          // (file <-> directory type change). Only remove the directory if no
+          // unselected, conflicted, excluded, or symlinked entries remain inside.
           const srcStat = lstatOrNull(srcAbs);
           if (srcStat && srcStat.isDirectory() && !srcStat.isSymbolicLink()) {
+            if (!isSafeEmptyDirTree(srcAbs)) {
+              conflicts.push({
+                path: change.path,
+                reason:
+                  "source directory still contains unselected, conflicted, excluded, or symlinked files; refusing to replace with a file",
+              });
+              continue;
+            }
             safeRemoveTree(srcAbs);
           }
           fs.mkdirSync(path.dirname(srcAbs), { recursive: true });
@@ -690,10 +788,17 @@ export class WorkspaceSync {
         ],
       };
     }
-    for (const change of this.selectChanges(paths)) {
+    const selected = this.selectChanges(paths);
+    // Remove staged-only additions before restoring files from Source so
+    // case-only renames and file<->dir reverts resolve without clobbering.
+    const ordered = [
+      ...selected.filter((c) => c.status === "added"),
+      ...selected.filter((c) => c.status !== "added"),
+    ];
+    for (const change of ordered) {
       const srcAbs = path.join(this.sourceDir, change.path);
       const dstAbs = path.join(this.stagingDir, change.path);
-      // Never restore/delete through a symlink/junction in staging.
+      // Never restore/delete through a symlink/junction in staging or Source.
       if (hasSymlinkOnPath(this.stagingDir, dstAbs)) {
         conflicts.push({
           path: change.path,
@@ -701,13 +806,28 @@ export class WorkspaceSync {
         });
         continue;
       }
+      if (hasSymlinkOnPath(this.sourceDir, srcAbs)) {
+        conflicts.push({
+          path: change.path,
+          reason: "refusing to read through a source symlink/junction",
+        });
+        continue;
+      }
       try {
         const srcStat = lstatOrNull(srcAbs);
         if (srcStat && srcStat.isFile() && !srcStat.isSymbolicLink()) {
           // The staging side may be a directory where Source has a file (type
-          // change); remove it so the file can be restored in its place.
+          // change); only remove it when no unselected/excluded/symlinked entries remain.
           const dstStat = lstatOrNull(dstAbs);
           if (dstStat && dstStat.isDirectory() && !dstStat.isSymbolicLink()) {
+            if (!isSafeEmptyDirTree(dstAbs)) {
+              conflicts.push({
+                path: change.path,
+                reason:
+                  "staging directory still contains unselected, excluded, or symlinked files; refusing to replace with a file",
+              });
+              continue;
+            }
             safeRemoveTree(dstAbs);
           }
           fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
@@ -719,6 +839,14 @@ export class WorkspaceSync {
           // own "deleted" entries.
           const dstStat = lstatOrNull(dstAbs);
           if (dstStat && dstStat.isDirectory() && !dstStat.isSymbolicLink()) {
+            if (!isSafeEmptyDirTree(dstAbs)) {
+              conflicts.push({
+                path: change.path,
+                reason:
+                  "staging directory still contains files; refusing to delete directory",
+              });
+              continue;
+            }
             safeRemoveTree(dstAbs);
           } else {
             fs.rmSync(dstAbs, { force: true });
