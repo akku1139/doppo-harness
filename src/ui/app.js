@@ -126,6 +126,11 @@
   const composerTodoFill = $("composerTodoFill");
   const composerTodoList = $("composerTodoList");
   const playwrightToggleBtn = $("playwrightToggleBtn");
+  const playwrightStateLabel = $("playwrightStateLabel");
+  const composerPlusBtn = $("composerPlusBtn");
+  const composerToolsMenu = $("composerToolsMenu");
+  const composerSlashTriggerBtn = $("composerSlashTriggerBtn");
+  const drawerScrim = $("drawerScrim");
   const composerModelTriggerBtn = $("composerModelTriggerBtn");
   const composerModelName = $("composerModelName");
   const composerModelSep = $("composerModelSep");
@@ -227,39 +232,40 @@
   let workspaceModalReturnFocus = null;
 
   // =========================================================================
-  // Sky theme (sky-day / sky-twilight) + localStorage persistence
+  // Theme presets (horizon-night / sky-twilight / sky-day) + localStorage
   // =========================================================================
 
-  const THEME_KEY = "doppo:theme";
+  const THEME_KEY = "doppo:theme:v2";
+  const THEME_ORDER = ["horizon-night", "sky-twilight", "sky-day"];
 
   function currentTheme() {
-    return document.documentElement.dataset.theme === "sky-twilight"
-      ? "sky-twilight"
-      : "sky-day";
+    const raw = document.documentElement.dataset.theme;
+    return THEME_ORDER.includes(raw) ? raw : "horizon-night";
   }
 
   function updateThemeToggleIcon() {
-    setIconName(
-      themeToggle,
-      currentTheme() === "sky-day" ? "sun-medium" : "moon-star",
-      16,
-    );
+    const t = currentTheme();
+    const icon =
+      t === "horizon-night"
+        ? "sparkles"
+        : t === "sky-twilight"
+          ? "moon-star"
+          : "sun-medium";
+    setIconName(themeToggle, icon, 16);
   }
 
   function applyTheme(theme) {
-    document.documentElement.dataset.theme =
-      theme === "sky-twilight" ? "sky-twilight" : "sky-day";
+    const next = THEME_ORDER.includes(theme) ? theme : "horizon-night";
+    document.documentElement.dataset.theme = next;
     try {
-      localStorage.setItem(THEME_KEY, document.documentElement.dataset.theme);
+      localStorage.setItem(THEME_KEY, next);
     } catch {
       // localStorage unavailable: theme still applies for this session
     }
-    // Syntax colors must track the sky: light tokens on the pale day glass,
-    // dark tokens on the twilight glass.
     const hljsCss = document.getElementById("hljsThemeCss");
     if (hljsCss) {
       hljsCss.href = `https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/${
-        document.documentElement.dataset.theme === "sky-day" ? "github" : "github-dark"
+        next === "sky-day" ? "github" : "github-dark"
       }.min.css`;
     }
     updateThemeToggleIcon();
@@ -267,7 +273,8 @@
 
   if (themeToggle) {
     themeToggle.addEventListener("click", () => {
-      applyTheme(currentTheme() === "sky-day" ? "sky-twilight" : "sky-day");
+      const idx = THEME_ORDER.indexOf(currentTheme());
+      applyTheme(THEME_ORDER[(idx + 1) % THEME_ORDER.length]);
     });
   }
 
@@ -655,6 +662,7 @@
     }
     if (e.key === "Escape") {
       e.preventDefault();
+      e.stopPropagation();
       closeSlashMenu();
       return true;
     }
@@ -1035,7 +1043,14 @@
     el.dataset.kind = kind || "info";
     el.textContent = String(text || "");
     toastStack.appendChild(el);
+    const reducedMotion =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     el._hideTimer = setTimeout(() => {
+      if (reducedMotion) {
+        el.remove();
+        return;
+      }
       el.style.opacity = "0";
       el._removeTimer = setTimeout(() => el.remove(), 220);
     }, 2600);
@@ -1054,13 +1069,15 @@
     if (running) {
       sendOrStopBtn.disabled = false;
       sendOrStopBtn.dataset.mode = "stop";
+      sendOrStopBtn.setAttribute("aria-label", "停止");
       sendOrStopLabel.textContent = "停止";
       setIconName(sendOrStopBtn, "square", 15);
     } else {
       sendOrStopBtn.dataset.mode = "send";
       sendOrStopBtn.disabled = inputEl.value.trim().length === 0;
+      sendOrStopBtn.setAttribute("aria-label", "送信");
       sendOrStopLabel.textContent = "送信";
-      setIconName(sendOrStopBtn, "arrow-up", 15);
+      setIconName(sendOrStopBtn, "arrow-up", 16);
     }
   }
 
@@ -4206,6 +4223,17 @@
     });
   }
 
+  let workspaceMenuOpenSeq = 0;
+
+  function closeComposerToolsMenu({ restoreFocus = false } = {}) {
+    if (!composerToolsMenu || composerToolsMenu.classList.contains("hidden")) return;
+    composerToolsMenu.classList.add("hidden");
+    if (composerPlusBtn) {
+      composerPlusBtn.setAttribute("aria-expanded", "false");
+      if (restoreFocus) composerPlusBtn.focus();
+    }
+  }
+
   document.addEventListener("click", (e) => {
     const chip = e.target.closest("[data-quick-prompt]");
     if (chip && !running) {
@@ -4214,15 +4242,57 @@
       return;
     }
     if (
+      composerToolsMenu &&
+      composerPlusBtn &&
+      !composerToolsMenu.classList.contains("hidden") &&
+      !composerToolsMenu.contains(e.target) &&
+      !composerPlusBtn.contains(e.target)
+    ) {
+      closeComposerToolsMenu();
+    }
+    if (
       workspaceMenu &&
       workspaceTriggerBtn &&
       !workspaceMenu.classList.contains("hidden") &&
       !workspaceMenu.contains(e.target) &&
       !workspaceTriggerBtn.contains(e.target)
     ) {
+      workspaceMenuOpenSeq++;
       workspaceMenu.classList.add("hidden");
     }
   });
+
+  if (composerPlusBtn && composerToolsMenu) {
+    composerPlusBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      workspaceMenuOpenSeq++;
+      const willOpen = composerToolsMenu.classList.contains("hidden");
+      if (workspaceMenu) workspaceMenu.classList.add("hidden");
+      if (composerModelMenu && !composerModelMenu.classList.contains("hidden")) {
+        composerModelMenu.classList.add("hidden");
+        if (composerModelTriggerBtn) {
+          composerModelTriggerBtn.setAttribute("aria-expanded", "false");
+        }
+      }
+      composerToolsMenu.classList.toggle("hidden", !willOpen);
+      composerPlusBtn.setAttribute("aria-expanded", String(willOpen));
+    });
+  }
+
+  if (composerSlashTriggerBtn && inputEl) {
+    composerSlashTriggerBtn.addEventListener("click", () => {
+      workspaceMenuOpenSeq++;
+      closeComposerToolsMenu();
+      if (!inputEl.value.trim()) {
+        inputEl.value = "/";
+      } else if (!inputEl.value.startsWith("/")) {
+        inputEl.value = `/${inputEl.value}`;
+      }
+      inputEl.focus();
+      inputEl.setSelectionRange(inputEl.value.length, inputEl.value.length);
+      inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
 
   if (newThreadBtn) {
     newThreadBtn.addEventListener("click", async () => {
@@ -4305,11 +4375,16 @@
   }
 
   if (workspaceTriggerBtn && workspaceMenu) {
-    workspaceTriggerBtn.addEventListener("click", async () => {
+    workspaceTriggerBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      closeComposerToolsMenu();
       if (workspaceMenu.classList.contains("hidden")) {
+        const seq = ++workspaceMenuOpenSeq;
         await loadWorkspaces();
+        if (seq !== workspaceMenuOpenSeq) return;
         workspaceMenu.classList.remove("hidden");
       } else {
+        workspaceMenuOpenSeq++;
         workspaceMenu.classList.add("hidden");
       }
     });
@@ -4446,13 +4521,49 @@
         void resolveBashApproval(false, "ユーザーにより拒否されました");
         return;
       }
-      if (settingsModal && !settingsModal.classList.contains("hidden")) closeSettingsModal();
-      if (workspaceModal && !workspaceModal.classList.contains("hidden")) closeWorkspaceModal();
-      if (workspaceMenu && !workspaceMenu.classList.contains("hidden")) {
-        workspaceMenu.classList.add("hidden");
+      if (settingsModal && !settingsModal.classList.contains("hidden")) {
+        closeSettingsModal();
+        return;
       }
-      closeComposerModelMenu();
-      closeSlashMenu();
+      if (workspaceModal && !workspaceModal.classList.contains("hidden")) {
+        closeWorkspaceModal();
+        return;
+      }
+      if (composerToolsMenu && !composerToolsMenu.classList.contains("hidden")) {
+        closeComposerToolsMenu({ restoreFocus: true });
+        return;
+      }
+      if (composerModelMenu && !composerModelMenu.classList.contains("hidden")) {
+        closeComposerModelMenu();
+        if (composerModelTriggerBtn) composerModelTriggerBtn.focus();
+        return;
+      }
+      if (workspaceMenu && !workspaceMenu.classList.contains("hidden")) {
+        workspaceMenuOpenSeq++;
+        workspaceMenu.classList.add("hidden");
+        if (composerPlusBtn) composerPlusBtn.focus();
+        return;
+      }
+      if (slashMenu && !slashMenu.classList.contains("hidden")) {
+        closeSlashMenu();
+        if (inputEl) inputEl.focus();
+        return;
+      }
+      if (
+        threadSidebar &&
+        mobileSidebarMq.matches &&
+        threadSidebar.classList.contains("open")
+      ) {
+        setSidebarOpen(false, { restoreFocus: true });
+        return;
+      }
+      if (
+        inspectorPane &&
+        overlayInspectorMq.matches &&
+        inspectorPane.classList.contains("open")
+      ) {
+        setInspectorOpen(false, { restoreFocus: true });
+      }
     }
   });
 
@@ -4513,6 +4624,9 @@
     if (!playwrightToggleBtn) return;
     playwrightToggleBtn.dataset.enabled = String(playwrightEnabled);
     playwrightToggleBtn.setAttribute("aria-pressed", String(playwrightEnabled));
+    if (playwrightStateLabel) {
+      playwrightStateLabel.textContent = playwrightEnabled ? "ON" : "OFF";
+    }
     playwrightToggleBtn.title = playwrightEnabled
       ? "Playwright MCP: ON（クリックで OFF — コードレビュー等のトークン節約）"
       : "Playwright MCP: OFF（クリックで ON — ブラウザ操作ツールを有効化）";
@@ -4832,6 +4946,9 @@
   if (composerModelTriggerBtn) {
     composerModelTriggerBtn.addEventListener("click", (e) => {
       e.stopPropagation();
+      workspaceMenuOpenSeq++;
+      if (workspaceMenu) workspaceMenu.classList.add("hidden");
+      closeComposerToolsMenu();
       toggleComposerModelMenu();
     });
   }
@@ -4844,10 +4961,7 @@
   if (composerModelManageBtn) {
     composerModelManageBtn.addEventListener("click", () => {
       closeComposerModelMenu();
-      if (inspectorPane && !inspectorPane.classList.contains("open")) {
-        inspectorPane.classList.add("open");
-        if (toggleInspectorBtn) toggleInspectorBtn.setAttribute("aria-pressed", "true");
-      }
+      setInspectorOpen(true);
       selectInspectorTab("model");
     });
   }
@@ -4873,17 +4987,64 @@
       }
     });
   }
+  const mobileSidebarMq = window.matchMedia("(max-width: 900px)");
+  const overlayInspectorMq = window.matchMedia("(max-width: 1024px)");
+
+  function isSidebarOpen() {
+    if (!threadSidebar) return false;
+    return mobileSidebarMq.matches
+      ? threadSidebar.classList.contains("open")
+      : !threadSidebar.classList.contains("collapsed");
+  }
+
+  function syncDrawerScrim() {
+    if (!drawerScrim) return;
+    const mobileSidebarVisible = Boolean(
+      mobileSidebarMq.matches && threadSidebar && threadSidebar.classList.contains("open"),
+    );
+    const overlayInspectorVisible = Boolean(
+      overlayInspectorMq.matches && inspectorPane && inspectorPane.classList.contains("open"),
+    );
+    drawerScrim.classList.toggle("hidden", !(mobileSidebarVisible || overlayInspectorVisible));
+  }
+
+  function syncSidebarState() {
+    if (!threadSidebar) return;
+    const open = isSidebarOpen();
+    if (toggleSidebarBtn) {
+      toggleSidebarBtn.setAttribute("aria-expanded", String(open));
+    }
+    threadSidebar.toggleAttribute("inert", !open);
+    syncDrawerScrim();
+  }
+
+  function setSidebarOpen(open, { restoreFocus = false } = {}) {
+    if (!threadSidebar) return;
+    if (mobileSidebarMq.matches) {
+      if (open) threadSidebar.classList.remove("collapsed");
+      threadSidebar.classList.toggle("open", open);
+    } else {
+      threadSidebar.classList.remove("open");
+      threadSidebar.classList.toggle("collapsed", !open);
+    }
+    syncSidebarState();
+    if (restoreFocus && toggleSidebarBtn) toggleSidebarBtn.focus();
+  }
+
+  function setInspectorOpen(open, { restoreFocus = false } = {}) {
+    if (!inspectorPane) return;
+    inspectorPane.classList.toggle("open", open);
+    if (toggleInspectorBtn) {
+      toggleInspectorBtn.setAttribute("aria-pressed", open ? "true" : "false");
+      toggleInspectorBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    }
+    syncDrawerScrim();
+    if (restoreFocus && toggleInspectorBtn) toggleInspectorBtn.focus();
+  }
+
   if (badgeModel) {
     const openModelInspector = () => {
-      if (inspectorPane && !inspectorPane.classList.contains("open")) {
-        inspectorPane.classList.add("open");
-      }
-      if (toggleInspectorBtn) {
-        toggleInspectorBtn.setAttribute(
-          "aria-pressed",
-          String(Boolean(inspectorPane && inspectorPane.classList.contains("open"))),
-        );
-      }
+      setInspectorOpen(true);
       selectInspectorTab("model");
     };
     badgeModel.addEventListener("click", openModelInspector);
@@ -4898,16 +5059,36 @@
 
   if (toggleSidebarBtn && threadSidebar) {
     toggleSidebarBtn.addEventListener("click", () => {
-      threadSidebar.classList.toggle("open");
+      setSidebarOpen(!isSidebarOpen());
     });
   }
 
   if (toggleInspectorBtn && inspectorPane) {
     toggleInspectorBtn.addEventListener("click", () => {
-      const open = inspectorPane.classList.toggle("open");
-      toggleInspectorBtn.setAttribute("aria-pressed", open ? "true" : "false");
+      setInspectorOpen(!inspectorPane.classList.contains("open"));
     });
   }
+
+  if (drawerScrim) {
+    drawerScrim.addEventListener("click", () => {
+      if (mobileSidebarMq.matches && threadSidebar && threadSidebar.classList.contains("open")) {
+        setSidebarOpen(false, { restoreFocus: true });
+      }
+      if (overlayInspectorMq.matches && inspectorPane && inspectorPane.classList.contains("open")) {
+        setInspectorOpen(false, { restoreFocus: true });
+      }
+    });
+  }
+
+  mobileSidebarMq.addEventListener("change", () => {
+    if (threadSidebar) {
+      threadSidebar.classList.remove("open");
+      threadSidebar.classList.remove("collapsed");
+    }
+    syncSidebarState();
+  });
+  overlayInspectorMq.addEventListener("change", syncDrawerScrim);
+  syncSidebarState();
 
   if (applyModeToggle) {
     applyModeToggle.addEventListener("click", () => {

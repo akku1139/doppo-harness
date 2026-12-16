@@ -541,7 +541,7 @@ export class McpStdioClient {
         {
           protocolVersion: "2024-11-05",
           capabilities: {},
-          clientInfo: { name: "doppo-harness", version: "0.6.1" },
+          clientInfo: { name: "doppo-harness", version: "0.6.2" },
         },
         timeoutMs,
       );

@@ -623,6 +623,17 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     });
   });
 
+  app.get("/horizon-canvas.js", (c) => {
+    const file = path.join(options.uiDir, "horizon-canvas.js");
+    if (!fs.existsSync(file)) {
+      return c.text("horizon-canvas.js not found", 404);
+    }
+    const js = fs.readFileSync(file, "utf8");
+    return c.body(js, 200, {
+      "Content-Type": "application/javascript; charset=utf-8",
+    });
+  });
+
   app.get("/app.js", (c) => {
     const file = path.join(options.uiDir, "app.js");
     if (!fs.existsSync(file)) {

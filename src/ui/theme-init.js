@@ -1,9 +1,9 @@
-// Restore the sky theme before first paint so the gradient never flashes.
+// Restore the theme before first paint so the backdrop never flashes.
 try {
-  document.documentElement.dataset.theme =
-    localStorage.getItem("doppo:theme") === "sky-twilight"
-      ? "sky-twilight"
-      : "sky-day";
+  const saved = localStorage.getItem("doppo:theme:v2");
+  const valid =
+    saved === "horizon-night" || saved === "sky-twilight" || saved === "sky-day";
+  document.documentElement.dataset.theme = valid ? saved : "horizon-night";
 } catch {
-  document.documentElement.dataset.theme = "sky-day";
+  document.documentElement.dataset.theme = "horizon-night";
 }

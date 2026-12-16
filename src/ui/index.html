@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ja" data-theme="sky-day">
+<html lang="ja" data-theme="horizon-night">
 <head>
   <meta charset="utf-8">
   <script src="/theme-init.js"></script>
@@ -8,10 +8,10 @@
 
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+JP:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600&display=swap" rel="stylesheet">
 
   <link rel="icon" href="data:,">
-  <link id="hljsThemeCss" rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github.min.css">
+  <link id="hljsThemeCss" rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css">
   <link rel="stylesheet" href="/styles.css">
   <link id="user-custom-css" rel="stylesheet" href="/api/theme/custom.css">
 
@@ -21,16 +21,36 @@
   <script defer src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.10.0/build/highlight.min.js"></script>
 </head>
 <body>
+  <div class="ambient-canvas" aria-hidden="true">
+    <canvas class="horizon-canvas" id="horizonCanvas"></canvas>
+    <div class="ambient-horizon"></div>
+    <div class="ambient-bloom"></div>
+  </div>
   <div class="app-shell">
     <!-- ================= Left: channels ================= -->
-    <aside class="sidebar" id="threadSidebar">
+    <aside class="sidebar" id="threadSidebar" aria-label="スレッド一覧">
       <div class="sidebar-brand">
-        <div class="brand-logo">
-          <i data-lucide="terminal" width="15" height="15"></i>
+        <div class="brand-logo" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 28 28" fill="none">
+            <defs>
+              <linearGradient id="doppoBrandTop" x1="14" y1="3" x2="14" y2="14.5" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#9cc0ff"/>
+                <stop offset="100%" stop-color="#eef5ff"/>
+              </linearGradient>
+              <linearGradient id="doppoBrandBot" x1="14" y1="14.5" x2="14" y2="25" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#ffcf96"/>
+                <stop offset="55%" stop-color="#e98c48"/>
+                <stop offset="100%" stop-color="#8b3f22"/>
+              </linearGradient>
+            </defs>
+            <path d="M14 3L21 13.8L14 14.8L7 13.8Z" fill="url(#doppoBrandTop)"/>
+            <path d="M7 13.8L14 14.8L21 13.8L14 25Z" fill="url(#doppoBrandBot)"/>
+            <path d="M7 13.8L14 14.8L21 13.8" stroke="#ffffff" stroke-opacity="0.7" stroke-width="0.7"/>
+          </svg>
         </div>
         <div class="brand-text">
           <div class="brand-name">doppo</div>
-          <div class="brand-sub">LOCAL AGENT HARNESS</div>
+          <div class="brand-sub">local harness</div>
         </div>
       </div>
 
@@ -42,17 +62,17 @@
       </div>
 
       <div class="sidebar-category" id="workspaceCategory">
-        <button class="category-head" id="workspaceCategoryToggle" type="button" aria-expanded="true">
+        <button class="category-head" id="workspaceCategoryToggle" type="button" aria-expanded="true" aria-controls="threadList">
           <i data-lucide="chevron-down" class="category-chevron" width="12" height="12"></i>
           <span class="category-name" id="sidebarWorkspaceName">workspace</span>
           <span class="category-count" id="sidebarThreadCount">0</span>
         </button>
-        <nav class="thread-list" id="threadList"></nav>
+        <nav class="thread-list" id="threadList" aria-label="スレッド"></nav>
       </div>
 
       <div class="sidebar-footer">
         <div class="sidebar-status">
-          <span class="sidebar-status-dot" id="sidebarStatusDot" data-state="idle"></span>
+          <span class="sidebar-status-dot" id="sidebarStatusDot" data-state="idle" aria-hidden="true"></span>
           <span class="sidebar-status-text" id="sidebarStatusText">待機中</span>
         </div>
         <div class="sidebar-footer-meta">
@@ -74,7 +94,7 @@
     <!-- ================= Center: channel + timeline ================= -->
     <main class="workspace">
       <header class="topbar">
-        <button class="icon-btn" id="toggleSidebarBtn" type="button" title="チャンネル一覧">
+        <button class="icon-btn" id="toggleSidebarBtn" type="button" title="チャンネル一覧" aria-label="チャンネル一覧を開閉" aria-controls="threadSidebar" aria-expanded="true">
           <i data-lucide="panel-left" width="16" height="16"></i>
         </button>
 
@@ -123,13 +143,13 @@
         <button class="icon-btn danger" id="headerStopBtn" type="button" title="停止" aria-label="停止">
           <i data-lucide="square" width="14" height="14"></i>
         </button>
-        <button class="icon-btn" id="resetBtn" type="button" title="このスレッドをクリア">
+        <button class="icon-btn" id="resetBtn" type="button" title="このスレッドをクリア" aria-label="このスレッドをクリア">
           <i data-lucide="rotate-ccw" width="16" height="16"></i>
         </button>
-        <button class="icon-btn" id="themeToggle" type="button" title="空のテーマを切替（sky-day / sky-twilight）" aria-label="空のテーマを切替">
-          <i data-lucide="sun-medium" width="16" height="16" id="themeToggleIcon"></i>
+        <button class="icon-btn" id="themeToggle" type="button" title="テーマを切替（Horizon / Twilight / Sky）" aria-label="テーマを切替">
+          <i data-lucide="sparkles" width="16" height="16" id="themeToggleIcon"></i>
         </button>
-        <button class="icon-btn" id="toggleInspectorBtn" type="button" title="右パネル開閉" aria-pressed="false">
+        <button class="icon-btn" id="toggleInspectorBtn" type="button" title="右パネル開閉" aria-label="右パネルを開閉" aria-controls="inspectorPane" aria-pressed="false" aria-expanded="false">
           <i data-lucide="panel-right" width="16" height="16"></i>
         </button>
       </header>
@@ -137,54 +157,74 @@
       <section class="timeline" id="log">
         <div class="timeline-inner" id="timelineInner">
           <div class="empty-state" id="emptyState">
-            <div class="empty-hero">
-              <div class="empty-logo">
-                <i data-lucide="terminal" width="22" height="22"></i>
-              </div>
-              <h1 class="empty-title">何を作りましょうか？</h1>
-              <p class="empty-sub">
-                シェルとファイル操作を備えた自律コーディングエージェントです。<code>find_files</code> /
-                <code>grep_search</code> で高速に調査し、最小差分で編集します。
-              </p>
-            </div>
-
-            <div class="quick-grid">
-              <button class="quick-card" type="button" data-quick-prompt="作業ディレクトリのファイル構成とプロジェクトの概要を調べて簡潔にまとめてください。">
-                <span class="quick-emoji">📂</span>
-                <div>
-                  <div class="quick-title">プロジェクト構成を調べる</div>
-                  <div class="quick-desc">ファイル一覧と概要を把握</div>
-                </div>
-              </button>
-              <button class="quick-card" type="button" data-quick-prompt="現在のコードにバグ・型エラー・構文エラーがないかチェックして、問題があれば修正案を示してください。">
-                <span class="quick-emoji">🔍</span>
-                <div>
-                  <div class="quick-title">コードをレビューする</div>
-                  <div class="quick-desc">バグや問題箇所を点検</div>
-                </div>
-              </button>
-              <button class="quick-card" type="button" data-quick-prompt="現在のプロジェクト構成を読み取って、セットアップ手順と使い方をまとめた README.md を作成してください。">
-                <span class="quick-emoji">📝</span>
-                <div>
-                  <div class="quick-title">README を作成する</div>
-                  <div class="quick-desc">構成・起動方法をドキュメント化</div>
-                </div>
-              </button>
-              <button class="quick-card" type="button" data-quick-prompt="テストやビルドコマンドを実行して、現在の動作状態と失敗箇所があれば報告してください。">
-                <span class="quick-emoji">🧪</span>
-                <div>
-                  <div class="quick-title">テスト・ビルドを実行</div>
-                  <div class="quick-desc">自動検証を実行して確認</div>
-                </div>
-              </button>
-            </div>
+            <ul class="quick-list" role="list" aria-label="おすすめの指示">
+              <li class="quick-row">
+                <button class="quick-item" type="button" data-quick-prompt="このプロジェクトのファイル構成を調べて、使われている技術と主要なファイルを簡潔にまとめてください。">
+                  <span class="quick-ico" aria-hidden="true"><i data-lucide="folder-search" width="17" height="17"></i></span>
+                  <span class="quick-text">プロジェクト構成を調べる</span>
+                  <span class="quick-hint" aria-hidden="true">
+                    <span class="quick-hint-label">実行</span>
+                    <svg class="quick-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none">
+                      <path d="M6.25 3.75L10.5 8L6.25 12.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </span>
+                </button>
+              </li>
+              <li class="quick-row">
+                <button class="quick-item" type="button" data-quick-prompt="型チェックとテストを実行して、エラーや失敗があれば原因を調べて修正してください。">
+                  <span class="quick-ico" aria-hidden="true"><i data-lucide="scan-search" width="17" height="17"></i></span>
+                  <span class="quick-text">エラーや不具合を修正する</span>
+                  <span class="quick-hint" aria-hidden="true">
+                    <span class="quick-hint-label">実行</span>
+                    <svg class="quick-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none">
+                      <path d="M6.25 3.75L10.5 8L6.25 12.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </span>
+                </button>
+              </li>
+              <li class="quick-row">
+                <button class="quick-item" type="button" data-quick-prompt="現在の変更差分を確認して、バグや影響範囲、改善点をレビューしてください。">
+                  <span class="quick-ico" aria-hidden="true"><i data-lucide="git-compare" width="17" height="17"></i></span>
+                  <span class="quick-text">変更内容をレビューする</span>
+                  <span class="quick-hint" aria-hidden="true">
+                    <span class="quick-hint-label">実行</span>
+                    <svg class="quick-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none">
+                      <path d="M6.25 3.75L10.5 8L6.25 12.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </span>
+                </button>
+              </li>
+            </ul>
           </div>
         </div>
       </section>
 
       <footer class="composer-wrap">
         <div class="composer">
-          <div class="workspace-menu hidden" id="workspaceMenu">
+          <div class="composer-tools-menu hidden" id="composerToolsMenu" role="group" aria-label="ツールとワークスペース">
+            <button class="ws-trigger composer-tool-row" id="workspaceTriggerBtn" type="button" aria-haspopup="true" aria-controls="workspaceMenu" title="作業プロジェクトを切り替え">
+              <i data-lucide="folder-git-2" width="14" height="14"></i>
+              <span class="composer-tool-label">Workspace</span>
+              <span class="ws-name" id="workspaceTriggerName">workspace</span>
+              <i data-lucide="chevron-right" class="ws-chevron" width="13" height="13"></i>
+            </button>
+            <button class="mcp-toggle composer-tool-row" id="playwrightToggleBtn" type="button" data-enabled="true" aria-pressed="true" title="Playwright MCP（ブラウザ操作ツール）の ON/OFF — ブラウザ不要時は OFF にするとトークンを節約できます">
+              <span class="mcp-toggle-dot" aria-hidden="true"></span>
+              <span class="composer-tool-label">Playwright MCP</span>
+              <span class="composer-tool-state" id="playwrightStateLabel">ON</span>
+            </button>
+            <button class="composer-tool-row" id="composerSlashTriggerBtn" type="button" aria-controls="slashMenu" title="スラッシュコマンド一覧を開く">
+              <i data-lucide="slash" width="14" height="14"></i>
+              <span class="composer-tool-label">スラッシュコマンド</span>
+              <span class="composer-tool-meta">/goal · /skills</span>
+            </button>
+            <div class="composer-tool-foot">
+              <span class="composer-tool-hint">Enter 送信 · Shift+Enter 改行</span>
+              <span class="protocol-badge" id="composerProtocol">openai</span>
+            </div>
+          </div>
+
+          <div class="workspace-menu hidden" id="workspaceMenu" role="group" aria-label="ワークスペース">
             <div class="ws-menu-head">
               <div class="ws-menu-title">Active Workspace</div>
               <div class="ws-menu-path" id="wsCurrentPathLabel"></div>
@@ -208,7 +248,7 @@
               <button class="cm-manage-btn" id="composerModelManageBtn" type="button" title="APIキー接続やローカル設定を開く">設定…</button>
             </div>
             <div class="cm-search-wrap">
-              <input class="cm-search" id="composerModelSearch" type="search" placeholder="モデルを検索…" autocomplete="off">
+              <input class="cm-search" id="composerModelSearch" type="search" placeholder="モデルを検索…" aria-label="モデルを検索" autocomplete="off">
             </div>
             <div class="cm-list" id="composerModelList"></div>
             <div class="cm-effort-bar hidden" id="composerModelEffortBar">
@@ -220,7 +260,7 @@
           <div class="slash-menu hidden" id="slashMenu" role="listbox" aria-label="スラッシュコマンド補完"></div>
 
           <div class="composer-todo hidden" id="composerTodo" aria-label="タスク進捗">
-            <div class="composer-todo-head" id="composerTodoHead" role="button" tabindex="0" aria-expanded="true">
+            <div class="composer-todo-head" id="composerTodoHead" role="button" tabindex="0" aria-expanded="true" aria-controls="composerTodoList">
               <span class="composer-todo-dot" id="composerTodoDot" data-state="idle"></span>
               <span class="composer-todo-count" id="composerTodoCount">TODO 0/0</span>
               <span class="composer-todo-current" id="composerTodoCurrent"></span>
@@ -233,33 +273,24 @@
           </div>
 
           <div class="composer-box">
-            <textarea class="composer-input" id="input" rows="1"
-              placeholder="エージェントへの指示を入力…（/ でコマンド補完 / Enter で送信）"></textarea>
-            <div class="composer-bar">
-              <div class="composer-left">
-                <button class="ws-trigger" id="workspaceTriggerBtn" type="button" title="作業プロジェクトを切り替え">
-                  <i data-lucide="folder-git-2" width="13" height="13"></i>
-                  <span class="ws-name" id="workspaceTriggerName">workspace</span>
-                  <i data-lucide="chevron-up" class="ws-chevron" width="12" height="12"></i>
-                </button>
-                <button class="composer-model-trigger" id="composerModelTriggerBtn" type="button" aria-haspopup="true" aria-expanded="false" title="モデル・Effort を切り替え">
-                  <i data-lucide="cpu" width="13" height="13"></i>
+            <div class="composer-row">
+              <button class="composer-plus-btn" id="composerPlusBtn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="composerToolsMenu" title="ワークスペース・ツール設定" aria-label="ワークスペースとツールを開く">
+                <i data-lucide="plus" width="18" height="18"></i>
+              </button>
+              <textarea class="composer-input" id="input" rows="1"
+                placeholder="doppo に質問・指示を入力…" aria-label="メッセージを入力"></textarea>
+              <div class="composer-actions">
+                <button class="composer-model-trigger" id="composerModelTriggerBtn" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="composerModelMenu" title="モデル・Effort を切り替え">
                   <span class="composer-model-name" id="composerModelName">model</span>
                   <span class="composer-model-sep hidden" id="composerModelSep">·</span>
                   <span class="composer-model-effort hidden" id="composerModelEffort"></span>
-                  <i data-lucide="chevron-up" class="ws-chevron" width="12" height="12"></i>
+                  <i data-lucide="chevron-up" class="composer-model-chevron" width="12" height="12" aria-hidden="true"></i>
                 </button>
-                <span class="protocol-badge" id="composerProtocol">openai</span>
-                <button class="mcp-toggle" id="playwrightToggleBtn" type="button" data-enabled="true" aria-pressed="true" title="Playwright MCP（ブラウザ操作ツール）の ON/OFF — ブラウザ不要時は OFF にするとトークンを節約できます">
-                  <span class="mcp-toggle-dot" aria-hidden="true"></span>
-                  <span>Playwright</span>
+                <button class="send-btn" id="sendOrStopBtn" type="button" disabled data-mode="send" aria-label="送信">
+                  <i data-lucide="arrow-up" width="16" height="16"></i>
+                  <span class="sr-only" id="sendOrStopLabel">送信</span>
                 </button>
-                <span class="composer-hint">Enter 送信 · Shift+Enter 改行</span>
               </div>
-              <button class="send-btn" id="sendOrStopBtn" type="button" disabled data-mode="send">
-                <i data-lucide="arrow-up" width="15" height="15"></i>
-                <span id="sendOrStopLabel">送信</span>
-              </button>
             </div>
           </div>
         </div>
@@ -267,7 +298,7 @@
     </main>
 
     <!-- ================= Right: inspector ================= -->
-    <aside class="inspector" id="inspectorPane">
+    <aside class="inspector" id="inspectorPane" aria-label="インスペクター">
       <div class="inspector-tabs">
         <button class="inspector-tab" id="tabFiles" type="button" data-active="false">
           <span>FILES</span>
@@ -425,12 +456,13 @@
       </div>
     </aside>
   </div>
+  <div class="drawer-scrim hidden" id="drawerScrim" aria-hidden="true"></div>
 
   <!-- ================= Settings Modal ================= -->
-  <div class="modal-overlay hidden" id="settingsModal" role="dialog" aria-modal="true">
+  <div class="modal-overlay hidden" id="settingsModal" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
     <div class="modal">
       <div class="modal-head">
-        <span class="modal-title">設定</span>
+        <span class="modal-title" id="settingsModalTitle">設定</span>
         <button class="icon-btn" id="closeSettingsBtn" type="button" aria-label="閉じる">
           <i data-lucide="x" width="16" height="16"></i>
         </button>
@@ -542,7 +574,7 @@
   </div>
 
   <!-- ================= Workspace Modal ================= -->
-  <div class="modal-overlay hidden" id="workspaceModal" role="dialog" aria-modal="true">
+  <div class="modal-overlay hidden" id="workspaceModal" role="dialog" aria-modal="true" aria-labelledby="wsModalTitle">
     <div class="modal sm">
       <div class="modal-head">
         <span class="modal-title" id="wsModalTitle">Workspace</span>
@@ -567,6 +599,7 @@
   <script defer type="module" src="/state.js"></script>
   <script defer type="module" src="/format.js"></script>
   <script defer type="module" src="/sanitize.js"></script>
+  <script defer src="/horizon-canvas.js"></script>
   <script defer src="/app.js"></script>
 </body>
 </html>
