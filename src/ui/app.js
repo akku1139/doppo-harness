@@ -10,8 +10,34 @@
   if (apiToken && typeof window.fetch === "function") {
     const nativeFetch = window.fetch.bind(window);
     window.fetch = (input, init) => {
-      const url = typeof input === "string" ? input : input?.url || "";
-      if (url.startsWith("/api/")) {
+      // Normalize `string`, `URL`, and `Request` inputs alike so the token is
+      // attached to every same-origin /api/* call regardless of call style.
+      let url = "";
+      try {
+        if (typeof input === "string") url = input;
+        else if (typeof URL === "function" && input instanceof URL) url = input.href;
+        else if (input && typeof input.url === "string") url = input.url;
+      } catch {
+        url = "";
+      }
+      let isApiPath = false;
+      if (url) {
+        if (url.startsWith("/api/")) {
+          isApiPath = true;
+        } else if (
+          typeof location !== "undefined" &&
+          location.origin &&
+          url.startsWith(location.origin)
+        ) {
+          // Absolute same-origin URL: inspect its pathname.
+          try {
+            isApiPath = new URL(url).pathname.startsWith("/api/");
+          } catch {
+            isApiPath = false;
+          }
+        }
+      }
+      if (isApiPath) {
         const headers = new Headers(init?.headers || (input instanceof Request ? input.headers : undefined));
         if (!headers.has("X-Doppo-Token")) {
           headers.set("X-Doppo-Token", apiToken);
@@ -78,6 +104,25 @@
   const scratchpadTime = $("scratchpadTime");
   const filesEmpty = $("filesEmpty");
   const filesList = $("filesList");
+  const checkpointsList = $("checkpointsList");
+  const checkpointsEmpty = $("checkpointsEmpty");
+  const composerBox = document.querySelector(".composer-box");
+  const composerAttachments = $("composerAttachments");
+  const composerAttachBtn = $("composerAttachBtn");
+  const composerImageInput = $("composerImageInput");
+  const composerSteer = $("composerSteer");
+  const composerSteerText = $("composerSteerText");
+  const composerImages = [];
+  const MAX_COMPOSER_IMAGES = 4;
+  const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+  let steerInFlight = false;
+  let checkpointsSeq = 0;
+
+  function hasComposerPayload() {
+    return Boolean(
+      (inputEl && inputEl.value.trim().length > 0) || composerImages.length > 0,
+    );
+  }
   const fileCountBadge = $("fileCountBadge");
   const applyModeToggle = $("applyModeToggle");
   const acceptAllBtn = $("acceptAllBtn");
@@ -207,14 +252,16 @@
   };
   let liveModelsByProvider = {};
   let modelFetchInFlight = {};
+  // Monotonic generations: a stale provider-models response (out-of-order or
+  // pre-endpoint-change) must never overwrite fresh catalog/draft state.
+  let modelFetchSeq = 0;
+  let modelApplySeq = 0;
   let composerTodoCollapsed = false;
   let composerTodoSeen = false;
   let runState = "idle";
   let lastRunHadError = false;
   let changesRefreshTimer = null;
   let wsModalMode = "create";
-  let activeToolRefs = new Map();
-  let lastToolRef = null;
   let activeThreadId = null;
   let goalState = null;
   let runAbortController = null;
@@ -222,6 +269,11 @@
   // Generation counters: an older async response must never paint over newer
   // state (thread list, goal/memory panel, pending changes).
   let threadsLoadSeq = 0;
+  // Background sidebar refreshes must never cancel an in-flight user mutation
+  // (selectThread/createThread/deleteThread/fork). While one is active,
+  // `loadThreads()` defers itself; the mutation's completion runs it.
+  let threadsUserOpsInFlight = 0;
+  let threadsRefreshQueued = false;
   let goalLoadSeq = 0;
   let goalSaveSeq = 0;
   let memoryLoadSeq = 0;
@@ -256,17 +308,24 @@
 
   function applyTheme(theme) {
     const next = THEME_ORDER.includes(theme) ? theme : "horizon-night";
-    document.documentElement.dataset.theme = next;
+    if (document.documentElement.dataset.theme !== next) {
+      document.documentElement.dataset.theme = next;
+    }
     try {
-      localStorage.setItem(THEME_KEY, next);
+      if (localStorage.getItem(THEME_KEY) !== next) {
+        localStorage.setItem(THEME_KEY, next);
+      }
     } catch {
       // localStorage unavailable: theme still applies for this session
     }
     const hljsCss = document.getElementById("hljsThemeCss");
     if (hljsCss) {
-      hljsCss.href = `https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/${
+      const href = `https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/${
         next === "sky-day" ? "github" : "github-dark"
       }.min.css`;
+      // Reassigning an identical href reloads the external stylesheet and
+      // forces a synchronous style pass on boot; only touch it when needed.
+      if (hljsCss.getAttribute("href") !== href) hljsCss.href = href;
     }
     updateThemeToggleIcon();
   }
@@ -332,14 +391,27 @@
     refreshIcons(container);
   }
 
+  const timeFormatter =
+    typeof Intl !== "undefined" && typeof Intl.DateTimeFormat === "function"
+      ? new Intl.DateTimeFormat("ja-JP", {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        })
+      : null;
+
   function formatTime(iso) {
     if (!iso) return "";
     try {
-      return new Date(iso).toLocaleTimeString("ja-JP", {
-        hour: "2-digit",
-        minute: "2-digit",
-        second: "2-digit",
-      });
+      const date = new Date(iso);
+      if (Number.isNaN(date.getTime())) return "";
+      return timeFormatter
+        ? timeFormatter.format(date)
+        : date.toLocaleTimeString("ja-JP", {
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+          });
     } catch {
       return "";
     }
@@ -369,6 +441,24 @@
       return f.formatCompactTokens(n);
     }
     return formatTokens(n);
+  }
+
+  function formatUsd(value) {
+    const f = typeof window !== "undefined" ? window.HarnessFormat : null;
+    if (f && typeof f.formatUsd === "function") return f.formatUsd(value);
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 0) return "—";
+    if (n === 0) return "$0.00";
+    if (n < 0.01) return "<$0.01";
+    if (n >= 1000) return `$${(n / 1000).toFixed(1)}k`;
+    return `$${n.toFixed(2)}`;
+  }
+
+  function formatJpy(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return "¥0";
+    if (n >= 1) return `¥${Math.round(n)}`;
+    return `¥${n.toFixed(2).replace(/0+$/, "").replace(/\.$/, "")}`;
   }
 
   function computeCacheStats(usage) {
@@ -479,9 +569,17 @@
     if (emptyStateEl) emptyStateEl.classList.remove("hidden");
   }
 
-  function scrollToBottom(force) {
+  let scrollRafId = 0;
+  let pendingScrollForce = false;
+  // Long threads are replayed newest-first in pages so opening a 200+ message
+  // session does not build/layout every historical tool row at once.
+  const REPLAY_PAGE_SIZE = 60;
+
+  function performScrollToBottom() {
+    scrollRafId = 0;
     if (!logEl) return;
-    if (!force && !autoScroll) return;
+    if (!pendingScrollForce && !autoScroll) return;
+    pendingScrollForce = false;
     // `.timeline` uses `scroll-behavior: smooth`. Smooth scrolling emits
     // intermediate scroll events while the stream keeps growing, and the
     // transient gap would flip autoScroll off mid-response. Follow instantly
@@ -490,6 +588,16 @@
     logEl.style.scrollBehavior = "auto";
     logEl.scrollTop = logEl.scrollHeight;
     logEl.style.scrollBehavior = previous;
+  }
+
+  function scrollToBottom(force) {
+    if (!logEl) return;
+    if (!force && !autoScroll) return;
+    if (force) pendingScrollForce = true;
+    // Coalesce bursts (streaming deltas, tool events, replay) into one layout
+    // read/write per frame instead of forcing a reflow on every append.
+    if (scrollRafId) return;
+    scrollRafId = requestAnimationFrame(performScrollToBottom);
   }
 
   if (logEl) {
@@ -609,9 +717,19 @@
     if (skillIndexCache) return;
     try {
       const res = await fetch("/api/skills");
-      if (res.ok) skillIndexCache = (await res.json()).skills || [];
-    } catch {
-      skillIndexCache = [];
+      if (!res.ok) {
+        // Surface the failure but leave the cache unset (null) so the next
+        // invocation retries instead of being permanently poisoned.
+        reportError(new Error(`HTTP ${res.status}`), "スキル一覧の取得");
+        return;
+      }
+      const body = await res.json();
+      skillIndexCache = (body && body.skills) || [];
+    } catch (err) {
+      // Transient network failure: keep the cache unset so a later
+      // `/skills` invocation retries the fetch rather than showing a
+      // permanently empty list.
+      reportError(err, "スキル一覧の取得");
     }
   }
 
@@ -789,7 +907,7 @@
         }
         await saveGoal({ goal: arg, status: "working" });
         appendSideNote("/goal", [`ゴールを設定しました: ${arg}`]);
-        if (!isRunning) await runOrStop(arg);
+        if (!running) await runOrStop(arg);
         return;
       }
       case "btw": {
@@ -801,22 +919,26 @@
         return;
       }
       case "fork": {
-        const seq = beginThreadsLoad();
-        const res = await fetch(`/api/threads/${encodeURIComponent(activeThreadId)}/fork`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: "{}",
-        });
-        if (seq !== threadsLoadSeq) return;
-        if (!res.ok) {
-          showToast(await res.text(), "error");
-          return;
+        const seq = beginThreadsUserOp();
+        try {
+          const res = await fetch(`/api/threads/${encodeURIComponent(activeThreadId)}/fork`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: "{}",
+          });
+          if (seq !== threadsLoadSeq) return;
+          if (!res.ok) {
+            showToast(await res.text(), "error");
+            return;
+          }
+          const body = await res.json();
+          if (!applyThreadList(seq, body)) return;
+          await renderSession();
+          appendSideNote("/fork", [`新スレッド「${body.title || "新しいスレッド"}」に分岐しました（元スレッドはそのまま残っています）`]);
+          if (arg && !running) await runOrStop(arg);
+        } finally {
+          endThreadsUserOp();
         }
-        const body = await res.json();
-        if (!applyThreadList(seq, body)) return;
-        await renderSession();
-        appendSideNote("/fork", [`新スレッド「${body.title || "新しいスレッド"}」に分岐しました（元スレッドはそのまま残っています）`]);
-        if (arg && !isRunning) await runOrStop(arg);
         return;
       }
       case "add-dir": {
@@ -897,7 +1019,7 @@
         const body = await res.json();
         const skillLabel = (body.activeSkill && body.activeSkill.name) || skillName;
         appendSideNote("/skills", [`スキル「${skillLabel}」をこのスレッドに適用しました（末尾注入・プレフィックス不変）`]);
-        if (rest && !isRunning) await runOrStop(rest);
+        if (rest && !running) await runOrStop(rest);
         return;
       }
       default:
@@ -1064,21 +1186,43 @@
     showToast(context ? `${context}: ${detail}` : detail, "error");
   }
 
+  function syncSteerUi() {
+    if (!composerSteer) return;
+    composerSteer.classList.toggle("hidden", !running);
+    if (!running) return;
+    const armed = hasComposerPayload();
+    composerSteer.dataset.armed = String(armed);
+    if (composerSteerText) {
+      composerSteerText.textContent = armed
+        ? (composerImages.length
+            ? `実行中 — 画像 ${composerImages.length} 枚と次のターンへ割り込み送信`
+            : "実行中 — Enter で次のターンへ割り込み送信")
+        : "実行中 — 入力して送信すると次のターンへ割り込みます";
+    }
+  }
+
   function syncSendButtonState() {
     if (!sendOrStopBtn || !sendOrStopLabel) return;
+    const hasPayload = hasComposerPayload();
     if (running) {
       sendOrStopBtn.disabled = false;
-      sendOrStopBtn.dataset.mode = "stop";
-      sendOrStopBtn.setAttribute("aria-label", "停止");
-      sendOrStopLabel.textContent = "停止";
-      setIconName(sendOrStopBtn, "square", 15);
+      const steer = hasPayload;
+      sendOrStopBtn.dataset.mode = steer ? "steer" : "stop";
+      sendOrStopBtn.setAttribute("aria-label", steer ? "割り込み送信" : "停止");
+      sendOrStopLabel.textContent = steer ? "割り込み送信" : "停止";
+      sendOrStopBtn.title = steer
+        ? "次のターンへ割り込み送信（停止はヘッダーの停止ボタン）"
+        : "停止";
+      setIconName(sendOrStopBtn, steer ? "arrow-up" : "square", steer ? 16 : 15);
     } else {
       sendOrStopBtn.dataset.mode = "send";
-      sendOrStopBtn.disabled = inputEl.value.trim().length === 0;
+      sendOrStopBtn.disabled = !hasPayload;
       sendOrStopBtn.setAttribute("aria-label", "送信");
       sendOrStopLabel.textContent = "送信";
+      sendOrStopBtn.title = "送信";
       setIconName(sendOrStopBtn, "arrow-up", 16);
     }
+    syncSteerUi();
   }
 
   function setComposerRunning(isRunning) {
@@ -1086,11 +1230,23 @@
     syncSendButtonState();
   }
 
-  function updateTurnBadge(turn, maxSteps, totalUsage) {
+  function updateTurnBadge(turn, maxSteps, totalUsage, cost) {
     const turnText = $("badgeTurnText");
     if (turnText) turnText.textContent = `${pad2(turn)} / ${pad2(maxSteps)}`;
     if (goalTurnText) goalTurnText.textContent = `${pad2(turn)} / ${pad2(maxSteps)}`;
-    if (!totalUsage) return;
+
+    const setText = (id, value) => {
+      const el = $(id);
+      if (el) el.textContent = value;
+    };
+    const costBadge = $("badgeCost");
+
+    if (!totalUsage) {
+      if (costBadge) costBadge.classList.add("hidden");
+      setText("ttCost", "—");
+      setText("ttCacheRate", "—");
+      return;
+    }
 
     const total = formatTokens(totalUsage.totalTokens);
     const input = formatTokens(totalUsage.inputTokens);
@@ -1108,6 +1264,17 @@
       cacheChip.textContent = hasCache ? `· ${stats.rate}% cached` : "";
     }
 
+    const hasCost =
+      cost &&
+      typeof cost.totalUsd === "number" &&
+      Number.isFinite(cost.totalUsd) &&
+      totalUsage.totalTokens > 0;
+    const usdLabel = hasCost ? formatUsd(cost.totalUsd) : "—";
+    const jpyLabel = hasCost ? formatJpy(cost.totalJpy) : "";
+    const costLabel = hasCost
+      ? `${cost.knownPricing === false ? "~" : ""}${usdLabel} (${jpyLabel})`
+      : "—";
+
     // Tooltip breakdown must stay consistent with the headline numbers.
     const cacheLine = hasCache
       ? `キャッシュヒット: ${cachedLabel} tok`
@@ -1124,18 +1291,24 @@
         cacheLine,
         rateLine,
         `実質新規入力: ${newInputLabel} tok`,
+        `概算コスト: ${costLabel}`,
       ].join("\n");
     }
 
-    const setText = (id, value) => {
-      const el = $(id);
-      if (el) el.textContent = value;
-    };
+    if (costBadge) {
+      costBadge.classList.toggle("hidden", !hasCost);
+      if (hasCost) {
+        setText("badgeCostText", `${cost.knownPricing === false ? "~" : ""}${usdLabel}`);
+        costBadge.title = `概算コスト ${costLabel}`;
+      }
+    }
+
     setText("ttInput", `${input} tok`);
     setText("ttOutput", `${output} tok`);
     setText("ttCache", hasCache ? `${cachedLabel} tok` : "—");
     setText("ttCacheRate", hasCache ? `${stats.rate}%` : "—");
     setText("ttNewInput", `${newInputLabel} tok`);
+    setText("ttCost", costLabel);
     setText("ttTotal", `${total} tok`);
   }
 
@@ -1161,6 +1334,27 @@
 
   function beginThreadsLoad() {
     return ++threadsLoadSeq;
+  }
+
+  // Runs a deferred background refresh once every user mutation has settled.
+  function maybeRunQueuedThreadsRefresh() {
+    if (!threadsRefreshQueued || threadsUserOpsInFlight > 0) return;
+    threadsRefreshQueued = false;
+    void loadThreads();
+  }
+
+  // Marks the start of an explicit user mutation (navigate/create/delete/
+  // fork). Background `loadThreads()` calls arriving while a mutation is in
+  // flight are queued instead of bumping the sequence counter, so they can
+  // never invalidate the mutation's own response.
+  function beginThreadsUserOp() {
+    threadsUserOpsInFlight += 1;
+    return beginThreadsLoad();
+  }
+
+  function endThreadsUserOp() {
+    threadsUserOpsInFlight = Math.max(0, threadsUserOpsInFlight - 1);
+    maybeRunQueuedThreadsRefresh();
   }
 
   function applyThreadList(seq, data) {
@@ -1196,7 +1390,8 @@
     if (sidebarThreadCount) {
       sidebarThreadCount.textContent = String(data.threads.length);
     }
-    activeThreadId = data.activeThreadId || null;
+    const nextActiveThreadId = data.activeThreadId || null;
+    activeThreadId = nextActiveThreadId;
 
     const active =
       data.threads.find((t) => t.id === data.activeThreadId) || null;
@@ -1247,7 +1442,7 @@
 
       const selectThread = async () => {
         if (isActive) return;
-        const seq = beginThreadsLoad();
+        const seq = beginThreadsUserOp();
         try {
           abortActiveRun();
           const res = await fetch(`/api/threads/${encodeURIComponent(t.id)}/select`, {
@@ -1263,6 +1458,8 @@
           await renderSession();
         } catch (err) {
           if (seq === threadsLoadSeq) reportError(err, "スレッド切替");
+        } finally {
+          endThreadsUserOp();
         }
       };
 
@@ -1278,7 +1475,7 @@
       del.setAttribute("aria-label", "削除");
       del.addEventListener("click", async (e) => {
         e.stopPropagation();
-        const seq = beginThreadsLoad();
+        const seq = beginThreadsUserOp();
         try {
           // Deleting the running thread must cancel its stream so late events
           // cannot append to the replacement timeline.
@@ -1302,6 +1499,8 @@
           }
         } catch (err) {
           if (seq === threadsLoadSeq) reportError(err, "スレッド削除");
+        } finally {
+          endThreadsUserOp();
         }
       });
 
@@ -1311,6 +1510,14 @@
   }
 
   async function loadThreads() {
+    // A user thread navigation/create/delete owns the sidebar right now; a
+    // background refresh would bump the sequence counter and make the
+    // mutation's own response look stale (UI out of sync with the server's
+    // active thread). Defer until the mutation settles.
+    if (threadsUserOpsInFlight > 0) {
+      threadsRefreshQueued = true;
+      return;
+    }
     const seq = beginThreadsLoad();
     try {
       const res = await fetch("/api/threads");
@@ -1607,12 +1814,16 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ mode }),
       });
-      if (res.ok) {
-        const body = await res.json();
-        renderApplyMode(body.applyMode || mode);
+      if (!res.ok) {
+        // A silent failure here strands the toggle in the wrong visual state;
+        // surface it so the user knows the server kept the old mode.
+        showToast(await res.text(), "error");
+        return;
       }
-    } catch {
-      // ignore
+      const body = await res.json();
+      renderApplyMode((body && body.applyMode) || mode);
+    } catch (err) {
+      reportError(err, "適用モードの切替");
     }
   }
 
@@ -1757,14 +1968,121 @@
     }
   }
 
+  function renderCheckpoints(payload) {
+    const items = Array.isArray(payload)
+      ? payload
+      : payload && Array.isArray(payload.checkpoints)
+        ? payload.checkpoints
+        : [];
+    if (!checkpointsList || !checkpointsEmpty) return;
+
+    checkpointsList.textContent = "";
+    checkpointsEmpty.classList.toggle("hidden", items.length > 0);
+
+    for (const cp of items) {
+      const row = document.createElement("div");
+      row.className = "checkpoint-row";
+      row.dataset.id = String(cp.id || "");
+
+      const info = document.createElement("div");
+      info.className = "checkpoint-info";
+
+      const label = document.createElement("span");
+      label.className = "checkpoint-label";
+      label.textContent = cp.label || `Turn ${pad2(cp.turn || 0)}`;
+      label.title = label.textContent;
+
+      const meta = document.createElement("span");
+      meta.className = "checkpoint-meta";
+      const fileList = Array.isArray(cp.files) ? cp.files : [];
+      const fileCount = fileList.length || Number(cp.files || 0);
+      meta.textContent = [
+        fileCount ? `${fileCount} files` : "",
+        cp.createdAt ? formatTime(cp.createdAt) : "",
+      ].filter(Boolean).join(" · ");
+      if (fileList.length > 0) meta.title = fileList.join("\n");
+
+      const rollback = document.createElement("button");
+      rollback.type = "button";
+      rollback.className = "mini-btn checkpoint-rollback";
+      rollback.textContent = "Rollback";
+      rollback.title = "このチェックポイントの直前状態へワークスペースを戻す";
+      rollback.addEventListener("click", () => {
+        void rollbackToCheckpoint(cp.id, label.textContent);
+      });
+
+      info.append(label, meta);
+      row.append(info, rollback);
+      checkpointsList.appendChild(row);
+    }
+  }
+
+  async function loadCheckpoints() {
+    const seq = ++checkpointsSeq;
+    try {
+      const res = await fetch("/api/checkpoints");
+      if (seq !== checkpointsSeq) return;
+      if (!res.ok) {
+        reportError(new Error(`HTTP ${res.status}`), "チェックポイントの取得");
+        return;
+      }
+      const body = await res.json();
+      // Re-check AFTER the await: a newer load may have started while the
+      // body was being parsed.
+      if (seq !== checkpointsSeq) return;
+      renderCheckpoints(body);
+    } catch (err) {
+      if (seq === checkpointsSeq) reportError(err, "チェックポイントの取得");
+    }
+  }
+
+  async function rollbackToCheckpoint(id, label) {
+    if (!id || !window.confirm(`「${label}」の直前状態へロールバックしますか？\n以降のファイル変更は元に戻ります。`)) {
+      return;
+    }
+    try {
+      const res = await fetch(`/api/checkpoints/${encodeURIComponent(id)}/rollback`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+      });
+      if (!res.ok) {
+        let msg = await res.text();
+        try {
+          const parsed = JSON.parse(msg);
+          if (parsed && parsed.error) msg = parsed.error;
+        } catch {
+          // keep raw text
+        }
+        reportError(new Error(msg), "ロールバック");
+        return;
+      }
+      const body = await res.json().catch(() => ({}));
+      if (body.checkpoints) renderCheckpoints(body);
+      else await loadCheckpoints();
+      await loadWorkspaceChanges();
+      showToast("チェックポイントへロールバックしました");
+    } catch (err) {
+      reportError(err, "ロールバック");
+    }
+  }
+
   async function loadWorkspaceChanges() {
     const seq = ++workspaceChangesSeq;
     try {
       const res = await fetch("/api/workspace/changes");
       if (seq !== workspaceChangesSeq) return;
-      if (res.ok) renderWorkspaceChanges(await res.json());
-    } catch {
-      // ignore
+      if (!res.ok) {
+        reportError(new Error(`HTTP ${res.status}`), "保留変更の取得");
+        return;
+      }
+      const body = await res.json();
+      // Re-check AFTER the await: a newer refresh may have started while the
+      // body was being parsed; a stale paint would flash old diffs.
+      if (seq !== workspaceChangesSeq) return;
+      renderWorkspaceChanges(body);
+      void loadCheckpoints();
+    } catch (err) {
+      if (seq === workspaceChangesSeq) reportError(err, "保留変更の取得");
     }
   }
 
@@ -1810,7 +2128,7 @@
     }
   }
 
-  function buildToolRow(id, name, args) {
+  function buildToolRow(name, args) {
     const row = document.createElement("div");
     row.className = "tool-row";
     row.dataset.state = "running";
@@ -1928,7 +2246,6 @@
     });
 
     const ref = {
-      id: id || null,
       el: row,
       outPre,
       group: null,
@@ -1946,8 +2263,6 @@
       },
       setOpen,
     };
-    if (id) activeToolRefs.set(id, ref);
-    lastToolRef = ref;
     return ref;
   }
 
@@ -1955,9 +2270,7 @@
   // Agent turn: flat vertical stack (no outer box)
   // =========================================================================
 
-  function createAgentTurnBlock() {
-    hideEmptyState();
-
+  function buildAgentTurn() {
     const turnEl = document.createElement("div");
     turnEl.className = "turn";
 
@@ -1977,6 +2290,8 @@
       activeText: null,
       refGroup: null,
       pendingRefs: new Set(),
+      toolRefsById: new Map(),
+      lastAnonymousToolRef: null,
       activeThinking: null,
       hasError: false,
       renderTimer: null,
@@ -2072,6 +2387,10 @@
 
       startTool(id, name, args) {
         this.finalizeText();
+        const ref = buildToolRow(name, args);
+        this.pendingRefs.add(ref);
+        if (id) this.toolRefsById.set(id, ref);
+        else this.lastAnonymousToolRef = ref;
         if (REFERENCE_TOOLS.has(name)) {
           let g = this.refGroup;
           if (!g) {
@@ -2101,8 +2420,6 @@
             g = { el, label, dur, list, count: 0, ms: 0, rows: [] };
             this.refGroup = g;
           }
-          const ref = buildToolRow(id, name, args);
-          this.pendingRefs.add(ref);
           ref.group = g;
           g.rows.push(ref);
           g.count += 1;
@@ -2110,22 +2427,20 @@
           g.list.appendChild(ref.el);
         } else {
           this.closeRefGroup();
-          const ref = buildToolRow(id, name, args);
-          this.pendingRefs.add(ref);
           this.el.appendChild(ref.el);
         }
       },
 
       completeTool(ev) {
-        let ref =
-          (ev.id && activeToolRefs.get(ev.id)) || lastToolRef || null;
+        let ref = ev.id ? this.toolRefsById.get(ev.id) : this.lastAnonymousToolRef;
         if (!ref) {
           // No matching start event (e.g. replayed or lost tool-start): build a
           // row and attach it, otherwise completing it mutates a detached node.
-          ref = buildToolRow(null, ev.name, "");
+          ref = buildToolRow(ev.name, "");
           this.el.appendChild(ref.el);
         }
-        if (ev.id) activeToolRefs.delete(ev.id);
+        if (ev.id) this.toolRefsById.delete(ev.id);
+        else this.lastAnonymousToolRef = null;
         this.pendingRefs.delete(ref);
 
         const isOk =
@@ -2313,8 +2628,6 @@
         this.stopThinking();
         this.finalizeText();
         for (const ref of this.pendingRefs) {
-          if (ref.id) activeToolRefs.delete(ref.id);
-          if (lastToolRef === ref) lastToolRef = null;
           ref.setOk(false);
           ref.setDurationLabel("中断");
           if (ref.outPre.textContent === "（待機中…）") {
@@ -2322,13 +2635,20 @@
           }
         }
         this.pendingRefs.clear();
+        this.toolRefsById.clear();
+        this.lastAnonymousToolRef = null;
         this.closeRefGroup();
       },
     };
 
-    timelineInner.appendChild(turnEl);
-    currentTurn = turn;
     return turn;
+  }
+
+  function createAgentTurnBlock() {
+    hideEmptyState();
+    currentTurn = buildAgentTurn();
+    timelineInner.appendChild(currentTurn.el);
+    return currentTurn;
   }
 
   function ensureCurrentTurn() {
@@ -2382,7 +2702,7 @@
     if (gpBlockers) gpBlockers.textContent = g.progress?.blockers || "—";
     const tasks = Array.isArray(g.tasks) ? g.tasks : [];
     renderTasks(tasks);
-    renderComposerTodo(tasks);
+    renderComposerTodo(tasks, g.status);
   }
 
   // Apply task edits optimistically so two quick clicks build on each other
@@ -2460,7 +2780,7 @@
 
   // Docked TODO panel above the composer. Mirrors the GOAL tasks and is kept in
   // sync purely via renderGoalState (SSE goal-update, thread switch, /reset).
-  function renderComposerTodo(tasks) {
+  function renderComposerTodo(tasks, goalStatus) {
     if (!composerTodo) return;
     const list = Array.isArray(tasks) ? tasks : [];
     if (list.length === 0) {
@@ -2476,32 +2796,74 @@
     }
     composerTodo.classList.remove("hidden");
 
-    const total = list.length;
-    const done = list.filter((t) => t.status === "done").length;
-    const allDone = done === total;
-    const doing = list.find((t) => t.status === "doing");
+    const effectiveGoalStatus =
+      goalStatus !== undefined ? goalStatus : goalState?.status;
+    const summary = window.HarnessFormat?.resolveTodoBarState
+      ? window.HarnessFormat.resolveTodoBarState(list, effectiveGoalStatus)
+      : (() => {
+          // Inline fallback: must mirror resolveTodoBarState's states exactly,
+          // including the "blocked" case (label "ブロック中").
+          const total = list.length;
+          const done = list.filter((t) => t.status === "done").length;
+          const allTasksDone = done === total;
+          const doing = list.find((t) => t.status === "doing");
+          const normalizedGoalStatus =
+            typeof effectiveGoalStatus === "string"
+              ? effectiveGoalStatus.trim().toLowerCase()
+              : "";
+          if (allTasksDone && normalizedGoalStatus === "working") {
+            return {
+              total,
+              done,
+              allTasksDone,
+              showCompleted: false,
+              label: "タスク完了・検証/作業継続中",
+              dotState: "doing",
+              fillState: "active",
+            };
+          }
+          if (allTasksDone && normalizedGoalStatus === "blocked") {
+            return {
+              total,
+              done,
+              allTasksDone,
+              showCompleted: false,
+              label: "ブロック中",
+              dotState: "idle",
+              fillState: "active",
+            };
+          }
+          const showCompleted = allTasksDone;
+          return {
+            total,
+            done,
+            allTasksDone,
+            showCompleted,
+            label: showCompleted
+              ? "すべてのタスクが完了しました"
+              : doing
+                ? doing.title || "進行中のタスク"
+                : "",
+            dotState: showCompleted ? "done" : doing ? "doing" : "idle",
+            fillState: showCompleted ? "done" : "active",
+          };
+        })();
 
     if (composerTodoCount) {
-      composerTodoCount.textContent = `TODO ${done}/${total}`;
+      composerTodoCount.textContent = `TODO ${summary.done}/${summary.total}`;
     }
     if (composerTodoCurrent) {
-      composerTodoCurrent.textContent = allDone
-        ? "すべてのタスクが完了しました"
-        : doing
-          ? doing.title || "進行中のタスク"
-          : "";
+      composerTodoCurrent.textContent = summary.label;
     }
     if (composerTodoDot) {
-      composerTodoDot.dataset.state = allDone
-        ? "done"
-        : doing
-          ? "doing"
-          : "idle";
+      composerTodoDot.dataset.state = summary.dotState;
     }
     if (composerTodoFill) {
-      const pct = total ? Math.round((done / total) * 100) : 0;
+      const pct = summary.total
+        ? Math.round((summary.done / summary.total) * 100)
+        : 0;
       composerTodoFill.style.width = `${pct}%`;
-      composerTodoFill.dataset.state = allDone ? "done" : "active";
+      composerTodoFill.dataset.state = summary.fillState;
     }
 
     const collapsed = composerTodoCollapsed;
@@ -2559,7 +2921,7 @@
     if (!composerTodo || composerTodo.classList.contains("hidden")) return;
     composerTodoCollapsed = !composerTodoCollapsed;
     const tasks = goalState && Array.isArray(goalState.tasks) ? goalState.tasks : [];
-    renderComposerTodo(tasks);
+    renderComposerTodo(tasks, goalState?.status);
   }
 
   function collectGoalPatch() {
@@ -2641,56 +3003,192 @@
   function setMemoryEditor(content, meta) {
     if (!memoryEditor) return;
     const text = content == null ? "" : String(content);
-    if (document.activeElement !== memoryEditor) memoryEditor.value = text;
+    memoryEditor.value = text;
     if (memoryMeta) {
       const chars = [...text].length;
       memoryMeta.textContent = meta || `${chars} / 12000 chars`;
     }
   }
 
+  let currentMemoryScope = "project";
+  let currentMemoryTopic = "";
+  let memoryReady = false;
+  // True while a memory save is in flight; an incoming memory-update SSE must
+  // not overwrite the editor content currently being saved.
+  let memorySaving = false;
+  const memoryScopeProjectBtn = $("memoryScopeProject");
+  const memoryScopeGlobalBtn = $("memoryScopeGlobal");
+  const memoryTopicsBar = $("memoryTopicsBar");
+  const memoryRulesBar = $("memoryRulesBar");
+
+  function syncMemoryScopeUi() {
+    if (memoryScopeProjectBtn) {
+      const isProj = currentMemoryScope === "project";
+      memoryScopeProjectBtn.dataset.active = isProj ? "true" : "false";
+      memoryScopeProjectBtn.setAttribute("aria-selected", isProj ? "true" : "false");
+    }
+    if (memoryScopeGlobalBtn) {
+      const isGlob = currentMemoryScope === "global";
+      memoryScopeGlobalBtn.dataset.active = isGlob ? "true" : "false";
+      memoryScopeGlobalBtn.setAttribute("aria-selected", isGlob ? "true" : "false");
+    }
+    if (memoryEditor) {
+      memoryEditor.placeholder =
+        currentMemoryScope === "global"
+          ? "全プロジェクト共通のユーザー方針・好み・コーディング規約…"
+          : "プロジェクト固有の永続メモリ（ビルド/テストコマンド・設計ルール・過去のハマりどころ…）";
+    }
+  }
+
+  function renderMemoryTopicsAndRules(body) {
+    if (memoryTopicsBar) {
+      const list =
+        currentMemoryScope === "global"
+          ? Array.isArray(body.globalTopics) ? body.globalTopics : []
+          : Array.isArray(body.topics) ? body.topics : [];
+      if (list.length === 0 && !currentMemoryTopic) {
+        memoryTopicsBar.classList.add("hidden");
+        memoryTopicsBar.replaceChildren();
+      } else {
+        memoryTopicsBar.classList.remove("hidden");
+        memoryTopicsBar.replaceChildren();
+        const makeChip = (slug, label) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "memory-topic-chip";
+          btn.textContent = label;
+          btn.dataset.active = currentMemoryTopic === slug ? "true" : "false";
+          btn.addEventListener("click", () => {
+            currentMemoryTopic = slug;
+            void loadMemory();
+          });
+          return btn;
+        };
+        memoryTopicsBar.appendChild(makeChip("", "Main"));
+        for (const t of list) {
+          if (t && typeof t.topic === "string") {
+            memoryTopicsBar.appendChild(makeChip(t.topic, t.topic));
+          }
+        }
+      }
+    }
+    if (memoryRulesBar) {
+      const rulesFiles = Array.isArray(body.rulesFiles) ? body.rulesFiles : [];
+      if (currentMemoryScope === "project" && rulesFiles.length > 0) {
+        memoryRulesBar.classList.remove("hidden");
+        memoryRulesBar.textContent = `Rules: ${rulesFiles.join(" · ")}`;
+      } else {
+        memoryRulesBar.classList.add("hidden");
+        memoryRulesBar.textContent = "";
+      }
+    }
+  }
+
   function memoryMetaLabel(body) {
     const content = typeof body.content === "string" ? body.content : "";
-    const project = body.projectId || "workspace";
+    const base =
+      currentMemoryScope === "global"
+        ? "global"
+        : body.projectId || "workspace";
+    const loc = currentMemoryTopic ? `${base}/${currentMemoryTopic}` : base;
     const max = Number(body.maxChars) || 12000;
-    return { content, max, meta: `${project} · ${[...content].length} / ${max}` };
+    return { content, max, meta: `${loc} · ${[...content].length} / ${max}` };
+  }
+
+  function setMemoryReady(ready) {
+    memoryReady = ready;
+    if (memoryEditor) memoryEditor.disabled = !ready;
+    if (memorySaveBtn) memorySaveBtn.disabled = !ready;
   }
 
   async function loadMemory() {
     const seq = ++memoryLoadSeq;
+    setMemoryReady(false);
+    syncMemoryScopeUi();
     try {
-      const res = await fetch("/api/memory");
+      const params = new URLSearchParams();
+      params.set("scope", currentMemoryScope);
+      if (currentMemoryTopic) params.set("topic", currentMemoryTopic);
+      const res = await fetch(`/api/memory?${params.toString()}`);
       if (seq !== memoryLoadSeq) return;
-      if (!res.ok) return;
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const body = await res.json();
       if (seq !== memoryLoadSeq) return;
+      renderMemoryTopicsAndRules(body);
       const parsed = memoryMetaLabel(body);
       setMemoryEditor(parsed.content, parsed.meta);
-    } catch {
-      // memory editor stays as-is
+      setMemoryReady(true);
+    } catch (err) {
+      if (seq !== memoryLoadSeq) return;
+      // Fail closed on a failed GET: keep the editor disabled and Save locked
+      // instead of clearing the editor and unlocking Save — an unlocked editor
+      // holding empty content invites overwriting the persisted memory with
+      // nothing on the next save. The Reload button stays enabled so the
+      // user can simply retry.
+      if (memoryMeta) memoryMeta.textContent = "読み込みに失敗しました（再読み込みで再試行できます）";
+      reportError(err, "メモリの読み込み");
+      setMemoryReady(false);
     }
+  }
+
+  if (memoryScopeProjectBtn) {
+    memoryScopeProjectBtn.addEventListener("click", () => {
+      if (currentMemoryScope === "project" && !currentMemoryTopic) return;
+      currentMemoryScope = "project";
+      currentMemoryTopic = "";
+      void loadMemory();
+    });
+  }
+  if (memoryScopeGlobalBtn) {
+    memoryScopeGlobalBtn.addEventListener("click", () => {
+      if (currentMemoryScope === "global" && !currentMemoryTopic) return;
+      currentMemoryScope = "global";
+      currentMemoryTopic = "";
+      void loadMemory();
+    });
   }
 
   if (memorySaveBtn) {
     memorySaveBtn.addEventListener("click", async () => {
-      if (!memoryEditor) return;
+      if (!memoryEditor || !memoryReady) return;
+      const seq = ++memoryLoadSeq;
+      const scope = currentMemoryScope;
+      const topic = currentMemoryTopic;
+      setMemoryReady(false);
+      memorySaving = true;
       try {
         const res = await fetch("/api/memory", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ content: memoryEditor.value }),
+          body: JSON.stringify({
+            content: memoryEditor.value,
+            scope,
+            topic: topic || undefined,
+          }),
         });
         if (res.ok) {
           const body = await res.json();
-          // A save is newer than any panel load that started earlier.
-          memoryLoadSeq += 1;
-          const parsed = memoryMetaLabel(body);
-          setMemoryEditor(parsed.content, parsed.meta);
-          showToast("プロジェクトメモリを保存しました");
+          if (seq === memoryLoadSeq) {
+            renderMemoryTopicsAndRules(body);
+            const parsed = memoryMetaLabel(body);
+            setMemoryEditor(parsed.content, parsed.meta);
+          }
+          showToast(
+            scope === "global"
+              ? "グローバルメモリを保存しました"
+              : "プロジェクトメモリを保存しました",
+          );
         } else {
           showToast(await res.text(), "error");
         }
       } catch (err) {
-        reportError(err, "プロジェクトメモリの保存");
+        if (seq === memoryLoadSeq) reportError(err, "メモリの保存");
+      } finally {
+        memorySaving = false;
+        // ALWAYS unlock the editor and Save button — on success and error
+        // alike. Only skip when a newer load/save owns the seq now; that
+        // operation re-enables readiness when it settles.
+        if (seq === memoryLoadSeq) setMemoryReady(true);
       }
     });
   }
@@ -2725,23 +3223,63 @@
     });
   }
 
-  function appendUserBubble(text, timestamp) {
-    hideEmptyState();
-    finalizeCurrentTurn();
+  // Only these image media types may ever reach an <img> src in the timeline.
+  const SAFE_IMAGE_MEDIA_TYPES = new Set([
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+  ]);
 
+  function buildUserBubble(text, timestamp, images) {
     const row = document.createElement("div");
     row.className = "msg-user";
 
     const bubble = document.createElement("div");
     bubble.className = "msg-user-bubble";
-    bubble.textContent = text;
+
+    if (Array.isArray(images) && images.length > 0) {
+      const strip = document.createElement("div");
+      strip.className = "msg-user-images";
+      for (const img of images) {
+        // Defense-in-depth: only whitelisted image media types and
+        // `data:image/` data URLs may be assigned to img.src. A crafted
+        // payload (e.g. `data:text/html`) is dropped, not rendered.
+        const dataUrl = typeof img.dataUrl === "string" ? img.dataUrl : "";
+        const mediaType = typeof img.mediaType === "string" ? img.mediaType : "";
+        const src = dataUrl.startsWith("data:image/")
+          ? dataUrl
+          : SAFE_IMAGE_MEDIA_TYPES.has(mediaType) && img.base64
+            ? `data:${mediaType};base64,${img.base64}`
+            : "";
+        if (!src) continue;
+        const el = document.createElement("img");
+        el.className = "msg-user-thumb";
+        el.src = src;
+        el.alt = img.label || img.name || "添付画像";
+        strip.appendChild(el);
+      }
+      if (strip.childNodes.length > 0) bubble.appendChild(strip);
+    }
+
+    if (text) {
+      const textEl = document.createElement("div");
+      textEl.textContent = text;
+      bubble.appendChild(textEl);
+    }
 
     const meta = document.createElement("div");
     meta.className = "msg-user-meta";
     meta.textContent = `YOU · ${formatTime(timestamp || new Date().toISOString())}`;
 
     row.append(bubble, meta);
-    timelineInner.appendChild(row);
+    return row;
+  }
+
+  function appendUserBubble(text, timestamp, images) {
+    hideEmptyState();
+    finalizeCurrentTurn();
+    timelineInner.appendChild(buildUserBubble(text, timestamp, images));
     scrollToBottom();
   }
 
@@ -2785,7 +3323,23 @@
         ensureCurrentTurn().completeTool(ev);
         break;
       case "turn-status":
-        updateTurnBadge(ev.turn, ev.maxSteps, ev.totalUsage);
+        updateTurnBadge(ev.turn, ev.maxSteps, ev.totalUsage, ev.cost);
+        break;
+      case "steer-applied": {
+        const queued = timelineInner.querySelector('.msg-user-steer[data-steer="queued"]');
+        if (queued) {
+          queued.dataset.steer = "applied";
+          const metaEl = queued.querySelector(".msg-user-meta");
+          if (metaEl) {
+            metaEl.textContent = `STEER · 適用済み · ${formatTime(new Date().toISOString())}`;
+          }
+        } else if (ev.text) {
+          appendUserBubble(ev.text, new Date().toISOString(), ev.images);
+        }
+        break;
+      }
+      case "checkpoint-created":
+        void loadCheckpoints();
         break;
       case "circuit-status":
         updateCircuitBadge(ev);
@@ -2799,8 +3353,18 @@
         renderGoalState(ev.goal);
         break;
       case "memory-update":
-        memoryLoadSeq += 1;
-        setMemoryEditor(ev.content);
+        // These events carry project main memory. Keep other scopes and
+        // topic editors independent, leave an in-progress edit alone, and
+        // never overwrite the exact content a save is currently writing.
+        if (
+          !memorySaving &&
+          memoryReady &&
+          currentMemoryScope === "project" &&
+          !currentMemoryTopic &&
+          document.activeElement !== memoryEditor
+        ) {
+          setMemoryEditor(ev.content);
+        }
         break;
       case "thread-title": {
         const title = String(ev.title || "");
@@ -3564,6 +4128,7 @@
       return;
     }
     modelFetchInFlight[providerId] = true;
+    const fetchSeq = ++modelFetchSeq;
     const api = stateHelpers();
     if (api) renderProviderConnectCard(api);
     try {
@@ -3577,16 +4142,23 @@
             providerId === "custom" ? modelDraft.compatProvider : undefined,
         }),
       });
+      if (fetchSeq !== modelFetchSeq) return; // superseded by a newer fetch/endpoint change
       if (!res.ok) {
         if (!options.silent) showToast(await res.text(), "error");
         return;
       }
-      applyProviderModelsPayload(providerId, await res.json(), options);
+      const body = await res.json();
+      if (fetchSeq !== modelFetchSeq) return;
+      applyProviderModelsPayload(providerId, body, options);
       coerceDraftEffort(stateHelpers());
     } catch (err) {
-      if (!options.silent) reportError(err, "モデル一覧の取得");
+      if (fetchSeq === modelFetchSeq && !options.silent) {
+        reportError(err, "モデル一覧の取得");
+      }
     } finally {
       modelFetchInFlight[providerId] = false;
+      // Always reconcile from CURRENT state (never from the stale payload):
+      // a superseded fetch cannot repopulate old custom models this way.
       renderModelTab();
     }
   }
@@ -3632,6 +4204,7 @@
     }
 
     if (providerConnectBtn) providerConnectBtn.disabled = true;
+    const fetchSeq = ++modelFetchSeq;
     try {
       const res = await fetch("/api/providers/connect", {
         method: "POST",
@@ -3643,11 +4216,13 @@
           compat_provider: compat,
         }),
       });
+      if (fetchSeq !== modelFetchSeq) return; // endpoint changed / newer fetch owns state
       if (!res.ok) {
         showToast(await res.text(), "error");
         return;
       }
       const body = await res.json();
+      if (fetchSeq !== modelFetchSeq) return;
       applyProviderModelsPayload(providerId, body, { silent: false });
       if (providerApiKeyInput) providerApiKeyInput.value = "";
       if (localApiKeyInput) localApiKeyInput.value = "";
@@ -3667,7 +4242,7 @@
         showToast("接続できませんでした。API キーを確認してください", "error");
       }
     } catch (err) {
-      reportError(err, "プロバイダー接続");
+      if (fetchSeq === modelFetchSeq) reportError(err, "プロバイダー接続");
     } finally {
       if (providerConnectBtn) providerConnectBtn.disabled = false;
     }
@@ -3676,6 +4251,7 @@
   async function applyModelDraft() {
     if (!modelDraft.model) return;
     const isCustom = modelDraft.provider === "custom";
+    const applySeq = ++modelApplySeq;
     try {
       const res = await fetch("/api/models/apply", {
         method: "POST",
@@ -3692,11 +4268,13 @@
             : {}),
         }),
       });
+      if (applySeq !== modelApplySeq) return; // superseded by a newer apply/endpoint change
       if (!res.ok) {
         showToast(await res.text(), "error");
         return;
       }
       const body = await res.json();
+      if (applySeq !== modelApplySeq) return;
       if (body && body.catalog) modelCatalog = body.catalog;
       const provider = catalogProvider(modelDraft.provider);
       const isCloud = !provider || provider.kind !== "local";
@@ -3717,7 +4295,7 @@
         showToast("モデル設定を適用しました");
       }
     } catch (err) {
-      reportError(err, "モデル設定の適用");
+      if (applySeq === modelApplySeq) reportError(err, "モデル設定の適用");
     }
   }
 
@@ -3751,6 +4329,10 @@
     setValue("toolProtocol", s.tool_protocol || "openai");
     const autoCompaction = $("autoCompaction");
     if (autoCompaction) autoCompaction.checked = s.auto_compaction !== false;
+    const autoMemory = $("autoMemory");
+    if (autoMemory) autoMemory.checked = s.auto_memory !== false;
+    const telemetryToggle = $("telemetryToggle");
+    if (telemetryToggle) telemetryToggle.checked = s.telemetry !== false;
     setValue("compactionThreshold", s.compaction_threshold_tokens || 180000);
     setValue("applyMode", s.apply_mode || "approval");
     renderApplyMode(s.apply_mode || "approval");
@@ -3761,6 +4343,7 @@
       s.reasoning_effort || "none",
       s.compat_provider || "openai-compatible",
     );
+    setValue("sysAppend", s.system_prompt_append || "");
     setValue("sys", s.system_prompt || "");
     const keyEl = $("key");
     if (keyEl) {
@@ -3803,10 +4386,13 @@
             : undefined,
           api_key: $("key") ? $("key").value : "",
           system_prompt: $("sys") ? $("sys").value : "",
+          system_prompt_append: $("sysAppend") ? $("sysAppend").value : "",
           max_tokens: Number($("maxTokens") ? $("maxTokens").value : 0),
           max_steps: Number($("maxSteps") ? $("maxSteps").value : 0),
           tool_protocol: $("toolProtocol") ? $("toolProtocol").value : "openai",
           auto_compaction: $("autoCompaction") ? $("autoCompaction").checked : true,
+          auto_memory: $("autoMemory") ? $("autoMemory").checked : true,
+          telemetry: $("telemetryToggle") ? $("telemetryToggle").checked : true,
           compaction_threshold_tokens: Number(
             $("compactionThreshold") ? $("compactionThreshold").value : 0,
           ),
@@ -3842,6 +4428,104 @@
   // Session rendering (replay)
   // =========================================================================
 
+  function buildHistoryPage(msgs, startIndex, endIndex) {
+    const fragment = document.createDocumentFragment();
+    let turn = null;
+    function getTurn() {
+      if (!turn) {
+        turn = buildAgentTurn();
+        fragment.appendChild(turn.el);
+      }
+      return turn;
+    }
+    for (let msgIndex = startIndex; msgIndex < endIndex; msgIndex++) {
+      const m = msgs[msgIndex];
+      if (m.role === "user") {
+        const text = String(m.content || "");
+        if (text.startsWith("[COMPACTED CONVERSATION SUMMARY]")) {
+          const summaryBody = text
+            .replace(/^\[COMPACTED CONVERSATION SUMMARY\][\s\S]*?\n\n/, "")
+            .trim();
+          getTurn().addCompaction({
+            turn: 0,
+            beforeTokens: 0,
+            afterTokens: 0,
+            summary: summaryBody || text,
+          });
+        } else if (text.startsWith("TOOL RESULT (")) {
+          const firstNl = text.indexOf("\n");
+          const headerLine = firstNl === -1 ? text : text.slice(0, firstNl);
+          const toolName = headerLine.replace(/^TOOL RESULT \((.+)\)$/, "$1");
+          const out = firstNl === -1 ? "" : text.slice(firstNl + 1);
+          const turn = getTurn();
+          turn.startTool(null, toolName, "");
+          turn.completeTool({
+            name: toolName,
+            output: out,
+            ok: !out.startsWith("ERROR:"),
+          });
+        } else {
+          turn?.finish();
+          turn = null;
+          fragment.appendChild(buildUserBubble(text, undefined, m.images));
+        }
+      } else if (m.role === "assistant") {
+        const turn = getTurn();
+        const visible = stripToolUseTags(m.content || "");
+        if (visible) turn.addTextBlock(visible);
+      } else if (m.role === "tool") {
+        const turn = getTurn();
+        turn.startTool(null, m.name || "tool", "");
+        turn.completeTool({
+          name: m.name || "tool",
+          output: m.output || "",
+          ok: !String(m.output || "").startsWith("ERROR:"),
+        });
+      } else if (m.role === "system") {
+        getTurn().appendAlert(m.content || "", false);
+      }
+    }
+    turn?.finish();
+    return fragment;
+  }
+
+  function renderHistory(msgs) {
+    let startIndex = Math.max(0, msgs.length - REPLAY_PAGE_SIZE);
+    if (startIndex > 0) {
+      const olderBar = document.createElement("div");
+      olderBar.className = "timeline-older";
+      const olderBtn = document.createElement("button");
+      olderBtn.type = "button";
+      olderBtn.className = "btn btn-secondary timeline-older-btn";
+      const updateLabel = () => {
+        olderBtn.textContent = `以前の ${startIndex} 件のメッセージを表示`;
+      };
+      updateLabel();
+      olderBtn.addEventListener("click", () => {
+        const endIndex = startIndex;
+        startIndex = Math.max(0, endIndex - REPLAY_PAGE_SIZE);
+        const wasAutoScrolling = autoScroll;
+        autoScroll = false;
+        const page = buildHistoryPage(msgs, startIndex, endIndex);
+        const oldHeight = logEl?.scrollHeight ?? 0;
+        const oldTop = logEl?.scrollTop ?? 0;
+        olderBar.after(page);
+        if (startIndex > 0) updateLabel();
+        else olderBar.remove();
+        if (logEl) {
+          const previous = logEl.style.scrollBehavior;
+          logEl.style.scrollBehavior = "auto";
+          logEl.scrollTop = Math.max(0, oldTop + logEl.scrollHeight - oldHeight);
+          logEl.style.scrollBehavior = previous;
+        }
+        autoScroll = wasAutoScrolling;
+      });
+      olderBar.appendChild(olderBtn);
+      timelineInner.appendChild(olderBar);
+    }
+    timelineInner.appendChild(buildHistoryPage(msgs, startIndex, msgs.length));
+  }
+
   async function renderSession() {
     // A session render supersedes any in-flight run for the previous thread.
     abortActiveRun();
@@ -3851,13 +4535,13 @@
     try {
       const [sessionRes, inspectorRes] = await Promise.all([
         fetch("/api/session"),
-        fetch("/api/inspector"),
+        fetch("/api/inspector").catch(() => null),
       ]);
       if (!sessionRes.ok) {
         throw new Error(`セッションの取得に失敗しました (HTTP ${sessionRes.status})`);
       }
       msgs = await sessionRes.json();
-      if (inspectorRes.ok) {
+      if (inspectorRes?.ok) {
         try {
           inspector = await inspectorRes.json();
         } catch {
@@ -3880,11 +4564,14 @@
       clearTimeout(currentTurn.renderTimer);
       currentTurn.renderTimer = null;
     }
+    if (scrollRafId) {
+      cancelAnimationFrame(scrollRafId);
+      scrollRafId = 0;
+    }
+    pendingScrollForce = false;
     timelineInner.innerHTML = "";
     if (emptyStateEl) timelineInner.appendChild(emptyStateEl);
     currentTurn = null;
-    activeToolRefs.clear();
-    lastToolRef = null;
     // Replay must never show a spinner; settle any leftover state first.
     runState = "idle";
     lastRunHadError = false;
@@ -3894,52 +4581,11 @@
     updateSidebarRunStatus();
 
     if (Array.isArray(msgs) && msgs.length > 0) {
+      // Replay in one batch: suppress per-item scroll/layout reads while the
+      // timeline is being rebuilt, then jump to the bottom once at the end.
+      autoScroll = false;
       hideEmptyState();
-      for (const m of msgs) {
-        if (m.role === "user") {
-          const text = String(m.content || "");
-          if (text.startsWith("[COMPACTED CONVERSATION SUMMARY]")) {
-            const summaryBody = text
-              .replace(/^\[COMPACTED CONVERSATION SUMMARY\][\s\S]*?\n\n/, "")
-              .trim();
-            ensureCurrentTurn().addCompaction({
-              turn: 0,
-              beforeTokens: 0,
-              afterTokens: 0,
-              summary: summaryBody || text,
-            });
-          } else if (text.startsWith("TOOL RESULT (")) {
-            const firstNl = text.indexOf("\n");
-            const headerLine = firstNl === -1 ? text : text.slice(0, firstNl);
-            const toolName = headerLine.replace(/^TOOL RESULT \((.+)\)$/, "$1");
-            const out = firstNl === -1 ? "" : text.slice(firstNl + 1);
-            const turn = ensureCurrentTurn();
-            turn.startTool(null, toolName, "");
-            turn.completeTool({
-              name: toolName,
-              output: out,
-              ok: !out.startsWith("ERROR:"),
-            });
-          } else {
-            appendUserBubble(text);
-          }
-        } else if (m.role === "assistant") {
-          const turn = ensureCurrentTurn();
-          const visible = stripToolUseTags(m.content || "");
-          if (visible) turn.addTextBlock(visible);
-        } else if (m.role === "tool") {
-          const turn = ensureCurrentTurn();
-          turn.startTool(null, m.name || "tool", "");
-          turn.completeTool({
-            name: m.name || "tool",
-            output: m.output || "",
-            ok: !String(m.output || "").startsWith("ERROR:"),
-          });
-        } else if (m.role === "system") {
-          ensureCurrentTurn().appendAlert(m.content || "", false);
-        }
-      }
-      finalizeCurrentTurn();
+      renderHistory(msgs);
     } else {
       showEmptyState();
     }
@@ -3950,18 +4596,20 @@
         inspector.lastTurn || 0,
         inspector.maxSteps || 60,
         inspector.totalUsage,
+        inspector.cost,
       );
+      if (inspector.checkpoints) {
+        renderCheckpoints(inspector.checkpoints);
+      }
       updateCircuitBadge(inspector.circuitState);
       // Even a null goal is authoritative for this thread: clear stale fields.
       renderGoalState(inspector.goal || null);
       if (goalSaveBtn) goalSaveBtn.disabled = true;
     }
-    // A thread switch (or reset) should land at the newest message.
     autoScroll = true;
-    requestAnimationFrame(() => scrollToBottom());
+    scrollToBottom(true);
     void loadWorkspaceChanges();
-    void loadGoalPanel();
-    void loadMemory();
+    if (!inspector) void loadGoalPanel();
   }
 
   // =========================================================================
@@ -4012,13 +4660,18 @@
     const text = (
       overrideText !== undefined ? overrideText : inputEl ? inputEl.value : ""
     ).trim();
-    if (!text) return;
+    const images = overrideText !== undefined ? [] : composerImages.slice();
+    if (!text && images.length === 0) return;
 
     submitInFlight = true;
     if (inputEl) inputEl.value = "";
+    if (images.length > 0) {
+      composerImages.length = 0;
+      renderComposerAttachments();
+    }
     autoResizeInput();
     autoScroll = true;
-    appendUserBubble(text);
+    appendUserBubble(text || `画像 ${images.length} 枚`, undefined, images);
     createAgentTurnBlock();
 
     lastRunHadError = false;
@@ -4029,18 +4682,46 @@
     const controller = new AbortController();
     runAbortController = controller;
     let reader = null;
+    let streamDrained = false;
+    let runSettled = false;
+    const settleRun = () => {
+      if (runSettled) return;
+      runSettled = true;
+      submitInFlight = false;
+      clearBashApprovals();
+      finalizeCurrentTurn();
+      transitionRunState(null, { streamEnd: true });
+      const pill = $("statusPill");
+      if (pill?.dataset.state === "running") setRunStatus("idle", "待機中");
+      setComposerRunning(false);
+      void loadWorkspaceChanges();
+      void loadThreads();
+    };
 
     try {
       const resp = await fetch("/api/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text }),
+        body: JSON.stringify({
+          text,
+          ...(images.length > 0
+            ? {
+                images: images.map(({ mediaType, base64, name }) => ({
+                  mediaType,
+                  base64,
+                  label: name,
+                })),
+              }
+            : {}),
+        }),
         signal: controller.signal,
       });
+      if (runAbortController !== controller) return;
       void loadThreads();
 
       if (!resp.ok || !resp.body) {
         let message = await resp.text();
+        if (runAbortController !== controller) return;
         try {
           const parsed = JSON.parse(message);
           if (parsed && typeof parsed.error === "string") message = parsed.error;
@@ -4067,7 +4748,11 @@
       const dispatch = (data) => {
         if (!data) return;
         try {
-          handleEvent(JSON.parse(data));
+          const event = JSON.parse(data);
+          handleEvent(event);
+          // A title update can arrive after the agent finishes. Keep reading
+          // the stream while letting the user submit the next message.
+          if (event.type === "done") settleRun();
         } catch {
           // ignore malformed SSE chunk
         }
@@ -4088,6 +4773,7 @@
 
       for (;;) {
         const { done, value } = await reader.read();
+        if (runAbortController !== controller) return;
         if (done) {
           // Flush any buffered partial multibyte sequence, then parse the tail.
           buf += dec.decode();
@@ -4097,6 +4783,8 @@
         buf += dec.decode(value, { stream: true });
         drainBuffer(false);
       }
+      // The stream ended on its own: nothing left to cancel.
+      streamDrained = true;
     } catch (e) {
       // Aborting is expected when the user switches/creates/resets a thread.
       if (!(e && e.name === "AbortError") && runAbortController === controller) {
@@ -4107,6 +4795,15 @@
       }
     } finally {
       const isCurrentRun = runAbortController === controller;
+      // Early exit (aborted/superseded run, mid-stream error): close the
+      // underlying stream so the server connection does not linger open.
+      if (!streamDrained && reader) {
+        try {
+          reader.cancel()?.catch(() => undefined);
+        } catch {
+          // reader already released/detached
+        }
+      }
       try {
         reader?.releaseLock();
       } catch {
@@ -4117,18 +4814,7 @@
       // composer/pill.
       if (isCurrentRun) {
         runAbortController = null;
-        submitInFlight = false;
-        clearBashApprovals();
-        if (currentTurn) finalizeCurrentTurn();
-        // Terminal sweep: no thinking spinner may survive the stream.
-        transitionRunState(null, { streamEnd: true });
-        const pill = $("statusPill");
-        if (pill && pill.dataset.state === "running") {
-          setRunStatus("idle", "待機中");
-        }
-        setComposerRunning(false);
-        void loadWorkspaceChanges();
-        void loadThreads();
+        settleRun();
       }
     }
   }
@@ -4184,15 +4870,209 @@
     syncSendButtonState();
   }
 
+  function imageFilesFrom(dataTransfer) {
+    const out = [];
+    if (!dataTransfer) return out;
+    for (const f of Array.from(dataTransfer.files || [])) {
+      if (f && f.type.startsWith("image/")) out.push(f);
+    }
+    if (out.length) return out;
+    for (const item of Array.from(dataTransfer.items || [])) {
+      if (item && item.kind === "file" && item.type.startsWith("image/")) {
+        const f = item.getAsFile();
+        if (f) out.push(f);
+      }
+    }
+    return out;
+  }
+
+  function readComposerImage(file) {
+    return new Promise((resolve, reject) => {
+      if (!file || !/^image\/(png|jpeg|webp|gif)$/.test(file.type)) {
+        reject(new Error("PNG / JPG / WebP / GIF のみ添付できます"));
+        return;
+      }
+      if (file.size > MAX_IMAGE_BYTES) {
+        reject(new Error("画像は 1 枚 4MB までです"));
+        return;
+      }
+      if (composerImages.length >= MAX_COMPOSER_IMAGES) {
+        reject(new Error(`画像は ${MAX_COMPOSER_IMAGES} 枚までです`));
+        return;
+      }
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error("画像の読み込みに失敗しました"));
+      reader.onload = () => {
+        const dataUrl = String(reader.result || "");
+        const comma = dataUrl.indexOf(",");
+        if (comma < 0) {
+          reject(new Error("画像の読み込みに失敗しました"));
+          return;
+        }
+        resolve({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          name: file.name || "pasted-image",
+          mediaType: file.type,
+          base64: dataUrl.slice(comma + 1),
+          dataUrl,
+        });
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function renderComposerAttachments() {
+    if (!composerAttachments) return;
+    composerAttachments.textContent = "";
+    for (const img of composerImages) {
+      const cell = document.createElement("div");
+      cell.className = "composer-attachment";
+      cell.title = img.name;
+
+      const thumb = document.createElement("img");
+      thumb.src = img.dataUrl;
+      thumb.alt = "";
+
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "composer-attachment-remove";
+      remove.textContent = "×";
+      remove.title = "画像を削除";
+      remove.setAttribute("aria-label", `${img.name} を削除`);
+      remove.addEventListener("click", () => {
+        const i = composerImages.findIndex((x) => x.id === img.id);
+        if (i >= 0) composerImages.splice(i, 1);
+        renderComposerAttachments();
+      });
+
+      cell.append(thumb, remove);
+      composerAttachments.appendChild(cell);
+    }
+    composerAttachments.classList.toggle("hidden", composerImages.length === 0);
+    syncSendButtonState();
+  }
+
+  async function addComposerFiles(files) {
+    for (const file of Array.from(files || [])) {
+      if (!file || !file.type.startsWith("image/")) continue;
+      try {
+        if (composerImages.length >= MAX_COMPOSER_IMAGES) {
+          showToast(`画像は ${MAX_COMPOSER_IMAGES} 枚までです`, "error");
+          break;
+        }
+        composerImages.push(await readComposerImage(file));
+      } catch (err) {
+        showToast(err && err.message ? err.message : String(err), "error");
+      }
+    }
+    renderComposerAttachments();
+  }
+
+  function appendSteerQueuedBubble(text, images) {
+    hideEmptyState();
+    const row = document.createElement("div");
+    row.className = "msg-user msg-user-steer";
+    row.dataset.steer = "queued";
+
+    const bubble = document.createElement("div");
+    bubble.className = "msg-user-bubble";
+    if (Array.isArray(images) && images.length > 0) {
+      const strip = document.createElement("div");
+      strip.className = "msg-user-images";
+      for (const img of images) {
+        if (!img.dataUrl) continue;
+        const el = document.createElement("img");
+        el.className = "msg-user-thumb";
+        el.src = img.dataUrl;
+        el.alt = img.name || "添付画像";
+        strip.appendChild(el);
+      }
+      if (strip.childNodes.length > 0) bubble.appendChild(strip);
+    }
+    if (text) {
+      const textEl = document.createElement("div");
+      textEl.textContent = text;
+      bubble.appendChild(textEl);
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "msg-user-meta";
+    meta.textContent = `STEER · 割り込み待機 · ${formatTime(new Date().toISOString())}`;
+
+    row.append(bubble, meta);
+    timelineInner.appendChild(row);
+    scrollToBottom();
+  }
+
+  async function sendSteering() {
+    if (!running || steerInFlight || !hasComposerPayload()) return;
+    // Capture the submitted payload and thread BEFORE awaiting: the user may
+    // keep typing (or switch threads) while the steer request is in flight.
+    const text = (inputEl ? inputEl.value : "").trim();
+    const images = composerImages.slice();
+    const threadId = activeThreadId;
+    steerInFlight = true;
+    try {
+      const res = await fetch("/api/run/steer", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text,
+          ...(images.length > 0
+            ? {
+                images: images.map(({ mediaType, base64, name }) => ({
+                  mediaType,
+                  base64,
+                  label: name,
+                })),
+              }
+            : {}),
+        }),
+      });
+      if (!res.ok) {
+        let msg = await res.text();
+        try {
+          const parsed = JSON.parse(msg);
+          if (parsed && parsed.error) msg = parsed.error;
+        } catch {
+          // keep raw
+        }
+        showToast(msg, "error");
+        return;
+      }
+      // The steer was accepted: clear the composer only of what was actually
+      // submitted. Text typed while awaiting stays; images attached while
+      // awaiting stay. If the user switched threads mid-flight, touch nothing.
+      if (threadId !== activeThreadId) return;
+      if (inputEl && inputEl.value.trim() === text) {
+        inputEl.value = "";
+      }
+      if (images.length > 0) {
+        for (const img of images) {
+          const idx = composerImages.indexOf(img);
+          if (idx !== -1) composerImages.splice(idx, 1);
+        }
+        renderComposerAttachments();
+      }
+      autoResizeInput();
+      appendSteerQueuedBubble(text || `画像 ${images.length} 枚`, images);
+    } catch (err) {
+      reportError(err, "割り込み送信");
+    } finally {
+      steerInFlight = false;
+    }
+  }
+
   // Shared by the Enter key handler and the send/stop button so slash commands
   // behave identically no matter how the composer is submitted.
   function handleSubmit() {
     if (running) {
-      void runOrStop();
+      if (hasComposerPayload()) void sendSteering();
+      else void runOrStop();
       return;
     }
     const value = inputEl ? inputEl.value : "";
-    if (value.trim().startsWith("/")) {
+    if (value.trim().startsWith("/") && composerImages.length === 0) {
       closeSlashMenu();
       if (inputEl) inputEl.value = "";
       autoResizeInput();
@@ -4208,6 +5088,12 @@
       autoResizeInput();
       void updateSlashMenu();
     });
+    inputEl.addEventListener("paste", (e) => {
+      const files = imageFilesFrom(e.clipboardData);
+      if (!files.length) return;
+      e.preventDefault();
+      void addComposerFiles(files);
+    });
     inputEl.addEventListener("blur", () => {
       // Let click-driven completion win over the blur.
       setTimeout(() => closeSlashMenu(), 120);
@@ -4218,8 +5104,44 @@
       if (handleSlashKeys(e)) return;
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
-        if (!running) handleSubmit();
+        if (running) {
+          if (hasComposerPayload()) void sendSteering();
+        } else {
+          handleSubmit();
+        }
       }
+    });
+  }
+
+  if (composerAttachBtn && composerImageInput) {
+    composerAttachBtn.addEventListener("click", () => {
+      closeComposerToolsMenu();
+      composerImageInput.value = "";
+      composerImageInput.click();
+    });
+    composerImageInput.addEventListener("change", () => {
+      void addComposerFiles(composerImageInput.files);
+    });
+  }
+
+  if (composerBox) {
+    composerBox.addEventListener("dragover", (e) => {
+      if (!Array.from(e.dataTransfer?.types || []).includes("Files")) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+      composerBox.dataset.drag = "true";
+    });
+    composerBox.addEventListener("dragleave", (e) => {
+      if (!(e.relatedTarget instanceof Node) || !composerBox.contains(e.relatedTarget)) {
+        delete composerBox.dataset.drag;
+      }
+    });
+    composerBox.addEventListener("drop", (e) => {
+      delete composerBox.dataset.drag;
+      const files = imageFilesFrom(e.dataTransfer);
+      if (!files.length) return;
+      e.preventDefault();
+      void addComposerFiles(files);
     });
   }
 
@@ -4296,7 +5218,7 @@
 
   if (newThreadBtn) {
     newThreadBtn.addEventListener("click", async () => {
-      const seq = beginThreadsLoad();
+      const seq = beginThreadsUserOp();
       try {
         abortActiveRun();
         const res = await fetch("/api/threads", {
@@ -4316,6 +5238,8 @@
         if (inputEl) inputEl.focus();
       } catch (err) {
         if (seq === threadsLoadSeq) reportError(err, "新規スレッド作成");
+      } finally {
+        endThreadsUserOp();
       }
     });
   }
@@ -4604,6 +5528,11 @@
       if (modelDraft.endpoint !== nextEndpoint) {
         modelDraft.endpoint = nextEndpoint;
         delete liveModelsByProvider.custom;
+        // Invalidate any in-flight fetch/apply bound to the OLD endpoint so a
+        // late response cannot overwrite fresh state or repopulate the old
+        // custom model list.
+        modelFetchSeq += 1;
+        modelApplySeq += 1;
       }
     });
   }
@@ -4758,6 +5687,7 @@
     const safeEffort =
       nextEffort && supported.includes(nextEffort) ? nextEffort : "none";
 
+    const applySeq = ++modelApplySeq;
     try {
       const res = await fetch("/api/models/apply", {
         method: "POST",
@@ -4774,11 +5704,13 @@
             : {}),
         }),
       });
+      if (applySeq !== modelApplySeq) return; // superseded by a newer apply/endpoint change
       if (!res.ok) {
         showToast(await res.text(), "error");
         return;
       }
       const body = await res.json();
+      if (applySeq !== modelApplySeq) return;
       if (body && body.catalog) modelCatalog = body.catalog;
       syncModelDraft();
       renderModelTab();
@@ -4795,7 +5727,7 @@
       }
       if (closeAfter) closeComposerModelMenu();
     } catch (err) {
-      reportError(err, "モデル切替");
+      if (applySeq === modelApplySeq) reportError(err, "モデル切替");
     }
   }
 
@@ -5118,11 +6050,12 @@
     // (the inline <head> script only sets data-theme, not the hljs stylesheet).
     applyTheme(currentTheme());
     autoResizeInput();
+    // Memory belongs to the workspace, so switching chat threads leaves its
+    // editor and any unsaved draft in place.
     Promise.all([
       loadSettings(),
       loadThreads(),
       loadWorkspaces(),
-      loadWorkspaceChanges(),
       renderSession(),
       loadMemory(),
     ]).catch((err) => reportError(err, "初期化"));

@@ -46,6 +46,60 @@ function endpointHostname(raw: string | undefined): string | null {
   }
 }
 
+function isOpenCodeProvider(provider: string, host: string | null): boolean {
+  return (
+    provider === "opencode-go" ||
+    provider === "opencode-zen" ||
+    host === "opencode.ai"
+  );
+}
+
+function resolveOpenCodeTransport(model: string): NativeTransportKind {
+  const normalized = (model ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/^opencode(?:-go|-zen)?\//, "");
+  if (
+    normalized.startsWith("claude-") ||
+    normalized.startsWith("qwen") ||
+    normalized === "minimax-m3"
+  ) {
+    return "anthropic";
+  }
+  if (
+    normalized.startsWith("gpt-") ||
+    normalized.startsWith("o1") ||
+    normalized.startsWith("o3") ||
+    normalized.startsWith("o4") ||
+    normalized.startsWith("grok-4") ||
+    normalized.startsWith("subq-") ||
+    normalized.startsWith("muse-")
+  ) {
+    return "openai";
+  }
+  if (normalized.startsWith("gemini-")) {
+    return "google";
+  }
+  return "openai-compatible";
+}
+
+function resolveOpenCodeBaseUrl(
+  rawEndpoint: string,
+  transport: NativeTransportKind,
+): string {
+  const trimmed = rawEndpoint.trim().replace(/\/+$/, "");
+  if (/^https:\/\/opencode\.ai\/zen\/go\/v1$/i.test(trimmed)) {
+    if (transport === "anthropic") {
+      return "https://opencode.ai/inference/go/anthropic/v1";
+    }
+    if (transport === "google") {
+      return "https://opencode.ai/inference/go/google/v1beta";
+    }
+    return "https://opencode.ai/inference/go/openai/v1";
+  }
+  return trimmed;
+}
+
 export function resolveNativeTransport(
   settings: TransportSettings,
 ): NativeTransportKind {
@@ -53,6 +107,9 @@ export function resolveNativeTransport(
   const rawEndpoint = (settings.endpoint_url ?? "").trim();
   const host = endpointHostname(rawEndpoint);
 
+  if (isOpenCodeProvider(provider, host)) {
+    return resolveOpenCodeTransport(settings.model);
+  }
   if (provider === "anthropic-compatible") {
     if (!rawEndpoint || host === "api.anthropic.com") return "anthropic";
     return "openai-compatible";
@@ -172,9 +229,17 @@ function asAiSdkV3Model(model: unknown): LanguageModel {
 
 function isOpenAIResponsesModel(model: string): boolean {
   const lower = model.toLowerCase();
-  return ["gpt-5", "o1", "o3", "o4", "codex"].some((marker) =>
-    lower.includes(marker),
-  );
+  return [
+    "gpt-5",
+    "gpt-6",
+    "o1",
+    "o3",
+    "o4",
+    "codex",
+    "grok-4",
+    "subq-",
+    "muse-",
+  ].some((marker) => lower.includes(marker));
 }
 
 function buildNativeProviderOptions(
@@ -334,20 +399,48 @@ export async function consumeStreamParts(
     abortSignal?: AbortSignal;
   },
 ): Promise<string> {
+  const { abortSignal } = handlers;
+  if (abortSignal?.aborted) return "";
+
   let text = "";
-  for await (const part of stream) {
-    if (handlers.abortSignal?.aborted) break;
-    if (part.type === "text-delta") {
-      const delta = part.text;
-      if (delta) {
-        text += delta;
-        handlers.onDelta(delta);
+  let finished = false;
+  const iterator = stream[Symbol.asyncIterator]();
+  const consume = async (): Promise<void> => {
+    while (!abortSignal?.aborted) {
+      const next = await iterator.next();
+      if (next.done) {
+        finished = true;
+        return;
       }
-    } else if (part.type === "reasoning-delta") {
-      const delta = part.text;
-      if (delta && handlers.onReasoning) handlers.onReasoning(delta);
-    } else if (part.type === "error") {
-      throw toStreamError(part.error);
+      if (abortSignal?.aborted) return;
+      const part = next.value;
+      if (part.type === "text-delta" && part.text) {
+        text += part.text;
+        handlers.onDelta(part.text);
+      } else if (part.type === "reasoning-delta" && part.text) {
+        handlers.onReasoning?.(part.text);
+      } else if (part.type === "error") {
+        throw toStreamError(part.error);
+      }
+    }
+  };
+
+  let onAbort: (() => void) | undefined;
+  try {
+    if (!abortSignal) {
+      await consume();
+    } else {
+      const cancelled = new Promise<void>((resolve) => {
+        onAbort = () => resolve();
+        abortSignal.addEventListener("abort", onAbort, { once: true });
+      });
+      await Promise.race([consume(), cancelled]);
+    }
+  } finally {
+    if (onAbort) abortSignal?.removeEventListener("abort", onAbort);
+    if (!finished) {
+      // A stuck async iterator may queue return() behind its pending next().
+      void Promise.resolve().then(() => iterator.return?.()).catch(() => undefined);
     }
   }
   return text;
@@ -523,17 +616,30 @@ export function toModelMessages(
  */
 export function createAiSdkLlmClient(settings: Settings): LlmClient {
   const transport = resolveNativeTransport(settings);
+  const openCode = isOpenCodeProvider(
+    (settings.provider ?? "").trim().toLowerCase(),
+    endpointHostname(settings.endpoint_url),
+  );
+  const extraHeaders = openCode
+    ? { "x-opencode-session": `doppo-${crypto.randomUUID()}` }
+    : undefined;
+  const effectiveEndpoint = openCode
+    ? resolveOpenCodeBaseUrl(settings.endpoint_url, transport)
+    : settings.endpoint_url;
+
   let model: LanguageModel;
   if (transport === "anthropic") {
     const anthropic = createAnthropic({
       apiKey: settings.api_key || "no-key",
-      baseURL: normalizeAnthropicBaseUrl(settings.endpoint_url),
+      baseURL: normalizeAnthropicBaseUrl(effectiveEndpoint),
+      ...(extraHeaders ? { headers: extraHeaders } : {}),
     });
     model = asAiSdkV3Model(anthropic(settings.model));
   } else if (transport === "openai") {
     const openai = createOpenAI({
       apiKey: settings.api_key || "no-key",
-      baseURL: settings.endpoint_url,
+      baseURL: effectiveEndpoint,
+      ...(extraHeaders ? { headers: extraHeaders } : {}),
     });
     model = asAiSdkV3Model(
       isOpenAIResponsesModel(settings.model)
@@ -543,14 +649,17 @@ export function createAiSdkLlmClient(settings: Settings): LlmClient {
   } else if (transport === "google") {
     const google = createGoogleGenerativeAI({
       apiKey: settings.api_key || "no-key",
-      baseURL: normalizeGoogleBaseUrl(settings.endpoint_url),
+      baseURL: normalizeGoogleBaseUrl(effectiveEndpoint),
+      ...(extraHeaders ? { headers: extraHeaders } : {}),
     });
     model = asAiSdkV3Model(google(settings.model));
   } else {
+    const apiKey = settings.api_key.trim();
     const provider = createOpenAICompatible({
       name: "harness-openai-compatible",
-      baseURL: normalizeEndpointBaseUrl(settings.endpoint_url),
-      apiKey: settings.api_key.trim() || undefined,
+      baseURL: normalizeEndpointBaseUrl(effectiveEndpoint),
+      ...(apiKey ? { apiKey } : {}),
+      ...(extraHeaders ? { headers: extraHeaders } : {}),
       // Cloud providers need `stream_options.include_usage` to emit token usage
       // (including cache reads) on streaming responses; local endpoints may reject
       // it, so it is enabled only for non-custom providers.
@@ -582,18 +691,28 @@ export function createAiSdkLlmClient(settings: Settings): LlmClient {
           : baseMessages;
       const result = streamText({
         model,
-        system: req.system.trim() ? buildSystemMessage(req.system, settings) : undefined,
+        ...(req.system.trim()
+          ? { system: buildSystemMessage(req.system, settings) }
+          : {}),
         messages,
-        tools: hasTools ? req.tools : undefined,
-        toolChoice: hasTools ? "auto" : undefined,
+        ...(hasTools ? { tools: req.tools, toolChoice: "auto" as const } : {}),
         maxOutputTokens: req.maxTokens,
         abortSignal: req.abortSignal,
         ...(hasProviderOptions ? { providerOptions } : {}),
       });
 
+      // Capture the derived SDK promises exactly once and attach noop
+      // rejection handlers RIGHT AWAY — before awaiting the stream body — so
+      // an aborted/errored stream can never surface as Node's
+      // `unhandledRejection` while (or after) the stream is consumed.
+      const toolCallsPromise = Promise.resolve(result.toolCalls);
+      const totalUsagePromise = Promise.resolve(result.totalUsage);
+      void toolCallsPromise.catch(() => undefined);
+      void totalUsagePromise.catch(() => undefined);
+
       const text = await consumeStreamParts(result.fullStream, {
         onDelta,
-        onReasoning,
+        ...(onReasoning !== undefined ? { onReasoning } : {}),
         abortSignal: req.abortSignal,
       });
 
@@ -608,15 +727,12 @@ export function createAiSdkLlmClient(settings: Settings): LlmClient {
         };
       }
 
-      const toolCallsPromise = Promise.resolve(result.toolCalls);
-      const totalUsagePromise = Promise.resolve(result.totalUsage);
-
       const settled = await new Promise<
         | { aborted: true }
         | {
             aborted: false;
-            rawToolCalls: Awaited<typeof result.toolCalls>;
-            rawUsage: Awaited<typeof result.totalUsage>;
+            rawToolCalls: Awaited<typeof toolCallsPromise>;
+            rawUsage: Awaited<typeof totalUsagePromise>;
           }
       >((resolve, reject) => {
         const onAbort = (): void => {
@@ -669,10 +785,16 @@ export function createAiSdkLlmClient(settings: Settings): LlmClient {
         rawUsage?.inputTokenDetails?.cacheReadTokens ??
         rawUsage?.cachedInputTokens;
       const usage = sanitizeTurnUsage({
-        inputTokens: rawUsage?.inputTokens,
-        outputTokens: rawUsage?.outputTokens,
-        totalTokens: rawUsage?.totalTokens,
-        cachedInputTokens,
+        ...(rawUsage?.inputTokens !== undefined
+          ? { inputTokens: rawUsage.inputTokens }
+          : {}),
+        ...(rawUsage?.outputTokens !== undefined
+          ? { outputTokens: rawUsage.outputTokens }
+          : {}),
+        ...(rawUsage?.totalTokens !== undefined
+          ? { totalTokens: rawUsage.totalTokens }
+          : {}),
+        ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
       });
 
       return {

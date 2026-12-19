@@ -3,7 +3,7 @@ import path from "node:path";
 import type tsTypes from "typescript";
 
 export type SyntaxCheckResult =
-  | { ok: true; skipped?: boolean }
+  | { ok: true; skipped?: boolean; reason?: string }
   | { ok: false; error: string };
 
 type TsModule = typeof tsTypes;
@@ -57,7 +57,11 @@ export function checkSyntax(
   if (kindKey !== undefined) {
     const ts = loadTypeScript();
     if (!ts) {
-      return { ok: true, skipped: true };
+      return {
+        ok: true,
+        skipped: true,
+        reason: "typescript パッケージが利用できないため TS/JS は未検証",
+      };
     }
     const scriptKind = ts.ScriptKind[kindKey];
     const sourceFile = ts.createSourceFile(
@@ -85,5 +89,9 @@ export function checkSyntax(
     return { ok: true };
   }
 
-  return { ok: true, skipped: true };
+  return {
+    ok: true,
+    skipped: true,
+    reason: `構文チェック未対応の拡張子 (${ext || "拡張子なし"})`,
+  };
 }

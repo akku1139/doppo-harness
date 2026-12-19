@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import { z } from "zod";
 import type { HarnessTool } from "./registry.js";
@@ -28,7 +28,7 @@ function appendBounded(
 }
 
 const BashInputSchema = z.object({
-  command: z.string().min(1),
+  command: z.string().trim().min(1).max(20_000),
   timeout_ms: z.number().int().min(1_000).max(600_000).optional(),
 });
 
@@ -65,15 +65,16 @@ export function capOutput(
 ): { text: string; truncated: boolean } {
   const chars = Array.from(text);
   const total = Math.max(chars.length, totalChars ?? chars.length);
-  const headLen = Math.min(chars.length, Math.floor(maxChars * 0.6));
-  const tailLen = Math.min(
-    Math.max(0, chars.length - headLen),
-    Math.max(0, maxChars - headLen),
-  );
+  const limit = Number.isFinite(maxChars) ? Math.max(0, Math.floor(maxChars)) : 0;
+  if (total <= limit) return { text, truncated: false };
 
-  if (chars.length <= maxChars && total <= maxChars) {
-    return { text, truncated: false };
-  }
+  // Reserve space using the largest possible omission count.
+  const budget = limit - countCodePoints("\n…(" + total + " 文字省略)…\n");
+  if (budget <= 1) return { text: chars.slice(0, limit).join(""), truncated: true };
+
+  const kept = Math.min(chars.length, budget);
+  const headLen = Math.floor(kept * 0.6);
+  const tailLen = kept - headLen;
 
   const omitted = total - headLen - tailLen;
   const head = chars.slice(0, headLen).join("");
@@ -113,22 +114,42 @@ export function buildChildEnv(
   source: NodeJS.ProcessEnv = process.env,
   extraAllowlist?: string[],
 ): NodeJS.ProcessEnv {
-  return buildSafeChildEnv(source, { extraAllowlist });
+  return buildSafeChildEnv(source, {
+    ...(extraAllowlist !== undefined ? { extraAllowlist } : {}),
+  });
 }
 
-function killProcessTree(pid: number | undefined): void {
-  if (!pid) return;
+function killProcessTree(pid: number | undefined, child?: ChildProcess): void {
+  // Direct-kill fallback: on Windows `taskkill` may be unavailable (missing binary,
+  // non-zero exit, sandbox restrictions); without this the whole tree leaks.
+  const fallbackKill = (): void => {
+    try {
+      child?.kill();
+    } catch {
+      // already exited
+    }
+  };
+  if (!pid || !Number.isFinite(pid)) {
+    fallbackKill();
+    return;
+  }
   if (process.platform === "win32") {
+    let killed = false;
     try {
       const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
         stdio: "ignore",
         windowsHide: true,
       });
-      killer.on("error", () => undefined);
+      killed = true;
+      killer.on("error", () => fallbackKill());
+      killer.on("exit", (code) => {
+        if (code !== 0) fallbackKill();
+      });
       killer.unref();
     } catch {
-      // ignore
+      killed = false;
     }
+    if (!killed) fallbackKill();
   } else {
     try {
       process.kill(-pid, "SIGKILL");
@@ -162,14 +183,17 @@ export function createBashTool(
         return { ok: false, output: "ERROR: bash: aborted by stop signal" };
       }
 
-      const approvalMode = ctx.bashApprovalMode ?? "never";
+      // Fail-closed: when the context omits an approval mode, classify the
+      // command and require approval for anything dangerous rather than
+      // silently running unclassified.
+      const approvalMode = ctx.bashApprovalMode ?? "dangerous";
       const approvalCheck = needsBashApproval(
         approvalMode,
         args.command,
         ctx.rootDir,
         {
-          extraDirs: ctx.extraDirs ? [...ctx.extraDirs] : undefined,
-          doppoHome: ctx.doppoHome,
+          ...(ctx.extraDirs ? { extraDirs: [...ctx.extraDirs] } : {}),
+          ...(ctx.doppoHome !== undefined ? { doppoHome: ctx.doppoHome } : {}),
         },
       );
 
@@ -285,7 +309,7 @@ export function createBashTool(
             clearTimeout(timer);
             timer = undefined;
           }
-          killProcessTree(child.pid);
+          killProcessTree(child.pid, child);
           forceTimer = setTimeout(() => finish(result), 2_000);
         };
 

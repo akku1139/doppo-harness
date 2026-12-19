@@ -337,6 +337,12 @@
     gl.attachShader(prog, vs);
     gl.attachShader(prog, fs);
     gl.linkProgram(prog);
+    return { prog, vs, fs };
+  }
+
+  function finalizeProgram(gl, linked) {
+    if (!linked) return null;
+    const { prog, vs, fs } = linked;
     gl.deleteShader(vs);
     gl.deleteShader(fs);
     if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
@@ -379,7 +385,37 @@
     gl.deleteTexture(target.tex);
   }
 
-  function initHorizonCanvas() {
+  function whenIdle(fn) {
+    const afterLoad = () => {
+      const run = () => {
+        if (typeof requestIdleCallback === "function") {
+          requestIdleCallback(() => fn(), { timeout: 1200 });
+        } else {
+          setTimeout(fn, 180);
+        }
+      };
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => requestAnimationFrame(run));
+      } else {
+        setTimeout(run, 0);
+      }
+    };
+    if (document.readyState === "complete") afterLoad();
+    else window.addEventListener("load", afterLoad, { once: true });
+  }
+
+  // The single active teardown for the currently-running horizon instance.
+  // `webglcontextrestored` must run it BEFORE re-initializing so listeners,
+  // observers and animation frames never stack up across context cycles.
+  let activeCleanup = null;
+
+  function runActiveCleanup() {
+    const cleanup = activeCleanup;
+    activeCleanup = null;
+    if (typeof cleanup === "function") cleanup();
+  }
+
+  async function initHorizonCanvas() {
     const canvas = document.getElementById("horizonCanvas");
     if (!canvas) return;
 
@@ -395,11 +431,47 @@
       document.documentElement.dataset.horizonGl = "fallback";
       return;
     }
+    // Set by the `webglcontextlost` handler; while true neither `tick` nor
+    // `syncAndDraw` may re-schedule a RAF on the dead context.
+    let contextLost = false;
 
-    const sceneProg = linkProgram(gl, VERT_SRC, SCENE_FRAG_SRC);
-    const blurProg = linkProgram(gl, VERT_SRC, BLUR_FRAG_SRC);
-    const compProg = linkProgram(gl, VERT_SRC, COMPOSITE_FRAG_SRC);
+    // Link shader programs without freezing the UI thread when the driver
+    // supports asynchronous program completion (Chrome/ANGLE do on D3D11).
+    const parallelExt = gl.getExtension("KHR_parallel_shader_compile");
+    const linked = [
+      linkProgram(gl, VERT_SRC, SCENE_FRAG_SRC),
+      linkProgram(gl, VERT_SRC, BLUR_FRAG_SRC),
+      linkProgram(gl, VERT_SRC, COMPOSITE_FRAG_SRC),
+    ];
+    if (linked.some((p) => !p)) {
+      for (const p of linked) {
+        if (p) {
+          gl.deleteShader(p.vs);
+          gl.deleteShader(p.fs);
+          gl.deleteProgram(p.prog);
+        }
+      }
+      document.documentElement.dataset.horizonGl = "fallback";
+      return;
+    }
+    if (parallelExt) {
+      const done = (p) =>
+        gl.getProgramParameter(p.prog, parallelExt.COMPLETION_STATUS_KHR) === true;
+      while (!gl.isContextLost() && !linked.every(done)) {
+        await new Promise((resolve) => setTimeout(resolve, 24));
+      }
+      if (gl.isContextLost()) {
+        // The context died mid-compile: fall back to the CSS horizon cleanly
+        // instead of finalizing programs on a dead GL context.
+        document.documentElement.dataset.horizonGl = "fallback";
+        return;
+      }
+    }
+    const [sceneProg, blurProg, compProg] = linked.map((p) => finalizeProgram(gl, p));
     if (!sceneProg || !blurProg || !compProg) {
+      for (const prog of [sceneProg, blurProg, compProg]) {
+        if (prog) gl.deleteProgram(prog);
+      }
       document.documentElement.dataset.horizonGl = "fallback";
       return;
     }
@@ -439,7 +511,9 @@
     let useFloat = hasFloatFbo;
 
     function rebuildTargets() {
-      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      // The background is heavily defocused, so 1x resolution is visually
+      // indistinguishable from 1.5x while cutting fill-rate by >2x on HiDPI.
+      const dpr = Math.min(window.devicePixelRatio || 1, 1);
       const nextW = Math.max(2, Math.round(window.innerWidth * dpr));
       const nextH = Math.max(2, Math.round(window.innerHeight * dpr));
       if (nextW === width && nextH === height && fboSharp && fboPing && fboPong) {
@@ -450,8 +524,10 @@
       canvas.width = width;
       canvas.height = height;
 
-      halfW = Math.max(2, Math.round(width * 0.5));
-      halfH = Math.max(2, Math.round(height * 0.5));
+      // The scene is defocused and bokeh-blurred, so a 0.4x render target is
+      // visually equivalent while saving ~36% fill-rate vs half-res.
+      halfW = Math.max(2, Math.round(width * 0.4));
+      halfH = Math.max(2, Math.round(height * 0.4));
 
       destroyFbo(gl, fboSharp);
       destroyFbo(gl, fboPing);
@@ -487,7 +563,7 @@
       targetCenterX = Math.max(0.15, Math.min(0.85, (rect.left + rect.width * 0.5) / vw));
     }
 
-    function hasCustomWallpaper() {
+    function detectCustomWallpaper() {
       try {
         const v = getComputedStyle(document.documentElement)
           .getPropertyValue("--app-bg-image")
@@ -498,10 +574,15 @@
       }
     }
 
+    // Cached environment state: reading getComputedStyle every animation frame
+    // forced a full style recalculation and made the idle UI surface sluggish.
+    let customWallpaper = false;
+    let windowFocused = typeof document.hasFocus === "function" ? document.hasFocus() : true;
+
     function isHorizonTheme() {
       const t = document.documentElement.dataset.theme;
       if (t && t !== "horizon-night") return false;
-      return !hasCustomWallpaper();
+      return !customWallpaper;
     }
 
     function renderFrame(timeSec) {
@@ -559,8 +640,11 @@
 
     let rafId = 0;
     let lastDrawMs = 0;
+    let syncRafId = 0;
     const startMs = performance.now();
-    const FRAME_INTERVAL_MS = 33;
+    // Clouds/waves drift imperceptibly slowly; 10fps cuts GPU fill-rate and
+    // compositor cost to a third of the original 30fps with no visible change.
+    const FRAME_INTERVAL_MS = 100;
 
     function stopLoop() {
       if (rafId) {
@@ -569,31 +653,40 @@
       }
     }
 
+    function canAnimate() {
+      return !document.hidden && windowFocused && !reducedMotionMq.matches && isHorizonTheme();
+    }
+
     function tick(nowMs) {
       rafId = 0;
-      if (document.hidden || !isHorizonTheme()) return;
+      if (contextLost) return;
+      if (document.hidden || !isHorizonTheme() || !windowFocused) return;
 
       const delta = nowMs - lastDrawMs;
       const centerDiff = Math.abs(targetCenterX - currentCenterX);
       if (delta >= FRAME_INTERVAL_MS || centerDiff > 0.001) {
         lastDrawMs = nowMs;
-        currentCenterX += (targetCenterX - currentCenterX) * (reducedMotionMq.matches ? 1.0 : 0.18);
+        currentCenterX += (targetCenterX - currentCenterX) * 0.18;
         if (Math.abs(targetCenterX - currentCenterX) < 0.0005) {
           currentCenterX = targetCenterX;
         }
-        const t = reducedMotionMq.matches ? 4.2 : (nowMs - startMs) * 0.001;
-        renderFrame(t);
+        renderFrame((nowMs - startMs) * 0.001);
       }
 
-      if (!reducedMotionMq.matches || Math.abs(targetCenterX - currentCenterX) > 0.0005) {
+      if (windowFocused && !reducedMotionMq.matches) {
         rafId = requestAnimationFrame(tick);
       }
     }
 
     function syncAndDraw() {
+      if (contextLost) return;
+      if (!document.hidden && typeof document.hasFocus === "function") {
+        windowFocused = document.hasFocus();
+      }
+      customWallpaper = detectCustomWallpaper();
       if (!isHorizonTheme()) {
         stopLoop();
-        if (hasCustomWallpaper()) {
+        if (customWallpaper) {
           document.documentElement.dataset.horizonGl = "wallpaper";
         }
         return;
@@ -607,67 +700,167 @@
         stopLoop();
         return;
       }
-      if (!rafId && !document.hidden) {
+      if (!rafId && canAnimate()) {
         lastDrawMs = 0;
         rafId = requestAnimationFrame(tick);
+      } else if (!rafId) {
+        // Paused (unfocused/hidden): draw one fresh frame for the new geometry.
+        currentCenterX = targetCenterX;
+        renderFrame((performance.now() - startMs) * 0.001);
       }
     }
 
-    window.addEventListener("resize", syncAndDraw, { passive: true });
-    document.addEventListener("visibilitychange", () => {
-      if (document.hidden) stopLoop();
-      else syncAndDraw();
-    });
-    reducedMotionMq.addEventListener("change", syncAndDraw);
+    function requestSync() {
+      if (contextLost) return;
+      if (syncRafId) return;
+      syncRafId = requestAnimationFrame(() => {
+        syncRafId = 0;
+        syncAndDraw();
+      });
+    }
 
+    const onWindowResize = () => requestSync();
+    const onWindowFocus = () => {
+      windowFocused = true;
+      requestSync();
+    };
+    const onWindowBlur = () => {
+      windowFocused = false;
+      stopLoop();
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) stopLoop();
+      else requestSync();
+    };
+    const onReducedMotionChange = () => requestSync();
+
+    window.addEventListener("resize", onWindowResize, { passive: true });
+    window.addEventListener("focus", onWindowFocus);
+    window.addEventListener("blur", onWindowBlur);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    reducedMotionMq.addEventListener("change", onReducedMotionChange);
+
+    let resizeObs = null;
     const wsEl = document.querySelector(".workspace");
     if (wsEl && typeof ResizeObserver === "function") {
-      new ResizeObserver(() => {
+      resizeObs = new ResizeObserver(() => {
+        if (contextLost) return;
         measureWorkspaceCenter();
-        if (!rafId && !document.hidden && isHorizonTheme()) {
-          rafId = requestAnimationFrame(tick);
+        if (!rafId && canAnimate()) {
+          requestSync();
+        } else if (!rafId && isHorizonTheme()) {
+          renderFrame((performance.now() - startMs) * 0.001);
         }
-      }).observe(wsEl);
+      });
+      resizeObs.observe(wsEl);
     }
 
     const customCssEl = document.getElementById("user-custom-css");
+    const onCustomCssLoad = () => requestSync();
     if (customCssEl) {
-      customCssEl.addEventListener("load", syncAndDraw);
+      customCssEl.addEventListener("load", onCustomCssLoad);
     }
 
-    const themeObs = new MutationObserver(() => syncAndDraw());
+    const themeObs = new MutationObserver(() => requestSync());
     themeObs.observe(document.documentElement, {
       attributes: true,
       attributeFilter: ["data-theme"],
     });
 
-    canvas.addEventListener("webglcontextlost", (e) => {
-      e.preventDefault();
-      stopLoop();
-      document.documentElement.dataset.horizonGl = "fallback";
-    });
-    canvas.addEventListener("webglcontextrestored", () => {
-      delete document.documentElement.dataset.horizonGl;
-      initHorizonCanvas();
-    });
+    function cancelSyncRaf() {
+      if (syncRafId) {
+        cancelAnimationFrame(syncRafId);
+        syncRafId = 0;
+      }
+    }
 
+    const onContextLost = (e) => {
+      e.preventDefault();
+      contextLost = true;
+      // Cancel BOTH loops so neither tick nor syncAndDraw can re-schedule a
+      // RAF while the context is lost.
+      stopLoop();
+      cancelSyncRaf();
+      document.documentElement.dataset.horizonGl = "fallback";
+    };
+    const onContextRestored = () => {
+      delete document.documentElement.dataset.horizonGl;
+      // Tear down the previous instance's listeners/observers/RAF ids BEFORE
+      // re-initializing, otherwise every restore cycle stacks duplicates.
+      runActiveCleanup();
+      void initHorizonCanvas();
+    };
+    canvas.addEventListener("webglcontextlost", onContextLost);
+    canvas.addEventListener("webglcontextrestored", onContextRestored);
+
+    // Single teardown for this instance: cancels both RAF ids, disconnects
+    // every observer, removes every listener registered above, and frees the
+    // GL resources while the context is still usable.
+    function cleanupHorizonCanvas() {
+      contextLost = true;
+      stopLoop();
+      cancelSyncRaf();
+      try {
+        themeObs.disconnect();
+      } catch {
+        // observer already disconnected
+      }
+      if (resizeObs) {
+        try {
+          resizeObs.disconnect();
+        } catch {
+          // observer already disconnected
+        }
+      }
+      window.removeEventListener("resize", onWindowResize);
+      window.removeEventListener("focus", onWindowFocus);
+      window.removeEventListener("blur", onWindowBlur);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      try {
+        reducedMotionMq.removeEventListener("change", onReducedMotionChange);
+      } catch {
+        // matchMedia listener removal is best-effort
+      }
+      if (customCssEl) customCssEl.removeEventListener("load", onCustomCssLoad);
+      canvas.removeEventListener("webglcontextlost", onContextLost);
+      canvas.removeEventListener("webglcontextrestored", onContextRestored);
+      if (!gl.isContextLost()) {
+        try {
+          destroyFbo(gl, fboSharp);
+          destroyFbo(gl, fboPing);
+          destroyFbo(gl, fboPong);
+          if (vao) gl.deleteVertexArray(vao);
+          gl.deleteProgram(sceneProg);
+          gl.deleteProgram(blurProg);
+          gl.deleteProgram(compProg);
+        } catch {
+          // GL teardown is best-effort; the context may be mid-loss.
+        }
+      }
+    }
+
+    activeCleanup = cleanupHorizonCanvas;
+
+    customWallpaper = detectCustomWallpaper();
     if (isHorizonTheme()) {
       document.documentElement.dataset.horizonGl = "active";
       measureWorkspaceCenter();
       currentCenterX = targetCenterX;
       rebuildTargets();
       renderFrame(4.2);
-      if (!reducedMotionMq.matches) {
+      if (canAnimate()) {
+        lastDrawMs = performance.now();
         rafId = requestAnimationFrame(tick);
       }
-    } else if (hasCustomWallpaper()) {
+    } else if (customWallpaper) {
       document.documentElement.dataset.horizonGl = "wallpaper";
     }
   }
 
-  if (document.readyState === "loading") {
-    window.addEventListener("DOMContentLoaded", initHorizonCanvas);
-  } else {
-    initHorizonCanvas();
-  }
+  // Defer WebGL startup until after first paint/idle so the fallback CSS
+  // horizon is interactive immediately and shader compilation never blocks
+  // initial page load.
+  whenIdle(() => {
+    void initHorizonCanvas();
+  });
 })();

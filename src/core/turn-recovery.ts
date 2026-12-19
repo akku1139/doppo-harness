@@ -14,7 +14,9 @@ export const COMPACTION_RESUME_PROMPT =
 /**
  * Words/phrasings that signal a genuine final statement (report, completion,
  * concluded statement). Deliberately excludes bare "〜します" intent narration,
- * which is what a model emits right before it should call a tool.
+ * which is what a model emits right before it should call a tool, and overly
+ * broad standalone words ("です", "テスト") that also appear in mid-task
+ * narration such as "この修正には追加のテストが必要です。".
  */
 const CONCLUSION_MARKERS = [
   "完了",
@@ -27,36 +29,74 @@ const CONCLUSION_MARKERS = [
   "変更点",
   "差分",
   "検証",
-  "テスト",
   "修正しました",
   "実装しました",
   "対応しました",
-  "です",
   "でした",
   "ました",
   "ありません",
   "done",
   "finished",
   "completed",
+  "passed",
+  "failed",
+  "verdict:",
+  "let me know",
   "lgtm",
 ];
 
 /**
  * Forward-looking narration ("I'll check X", "Let me look", "次に読む") that a
  * model emits when it means to act next but forgot to call the tool.
+ *
+ * Strictly excludes bare `します` and reporting/closing verbs (`報告します`,
+ * `回答します`, `完了します`, `問題ありません`, `Let me know`, etc.) so a
+ * complete final report is never misclassified as an empty turn.
  */
 const INTENT_PATTERN =
-  /(確認します|実行します|調べます|見ます|読みます|進めます|始めます|やります|行います|します|しよう|する予定|確認する|実行する|調べる|見る|読む|進める|(次に|これから|まず|では|それでは))|\b(let me|i'll|i will|i'm going to|i am going to|next,? i|now i)\b/i;
+  /(?:確認|実行|調査|修正|実装|検証|テスト|作成|更新|編集|削除)します[。．!！]?$|(?:調べます|見ます|読みます|進めます|進みます|始めます|やります|続けます|移ります|取り組みます)[。．!！]?$|(?:確認|実行|調査|修正|実装|検証|テスト|作成|更新|編集|削除|進め)る[。．!！]?$|しよう(?:と思います)?[。．!！]?$|する予定です?[。．!！]?$|^(?:次に|次は|これから|まず|では|それでは)[\s、,]*(?:.+?(?:します|する|見ます|読みます|調べます|進めます|進みます|始めます|続けます|移ります|取り組みます))[。．!！]?$|\b(?:let me (?:check|read|inspect|look|run|search|verify|edit|fix|update|open|review|examine)|i(?:'ll| will| am going to|'m going to) (?:check|read|inspect|look|run|search|verify|edit|fix|update|open|review|examine|start|continue|now\b))\b/i;
+
+const REPORTING_OR_CLOSING_ENDING =
+  /(?:報告|回答|共有|説明|判断|完了|終了|記載|提示|通知|お伝え)します[。．!！)）」』]*$|(?:しません|行いません|必要(?:は|が)ありません|問題ありません)[。．!！)）」』]*$|\blet me know\b/i;
+
+const ENGLISH_COMPLETE_STATEMENT =
+  /^(?:the )?(?:dry run|run|review|inspection|check|verification|test|build|work|task|setup|analysis)(?: is)? complete\.?$/i;
+
+/**
+ * Returns the final sentence of the text (last non-empty line, last sentence
+ * within it) so intent checks look at how the message *ends* rather than at
+ * incidental words quoted earlier in a long report.
+ */
+function trailingSentence(text: string): string {
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const lastLine = lines[lines.length - 1] ?? "";
+  const sentences = lastLine
+    .split(/[。．！？]+|(?<=[.!?])\s+/)
+    .map((sentence) => sentence.trim())
+    .filter((sentence) => sentence.length > 0);
+  return sentences[sentences.length - 1] ?? lastLine;
+}
 
 /**
  * Heuristic for "the model actually finished the task". Used only to decide
  * whether a tool-less turn is an empty stub that needs a nudge, so it stays
  * generous for real answers: report headings, completion words, past-tense
  * statements, or a reasonably long body all count as final.
+ *
+ * Forward-intent narration ("次は〜に進みます") is checked FIRST: a long
+ * mid-task status update that quotes completion markers or a task table must
+ * not be mistaken for a final answer just because it exceeded the length
+ * threshold, or the run silently ends with work still open.
  */
 export function isConclusiveAnswer(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
+  const lastSentence = trailingSentence(trimmed);
+  if (looksLikeIntent(lastSentence)) return false;
+  if (ENGLISH_COMPLETE_STATEMENT.test(lastSentence)) return true;
   if (trimmed.length >= 120) return true;
   if (/(^|\n)#{1,6}\s/.test(trimmed)) return true;
   const lower = trimmed.toLowerCase();
@@ -65,8 +105,20 @@ export function isConclusiveAnswer(text: string): boolean {
 
 function looksLikeIntent(text: string): boolean {
   const trimmed = text.trim();
-  if (/(…|\.\.\.)\s*$/.test(trimmed)) return true;
+  if (!trimmed) return false;
+  if (REPORTING_OR_CLOSING_ENDING.test(trimmed)) return false;
+  if (trimmed.length < 40 && /(…|\.\.\.)\s*$/.test(trimmed)) return true;
   return INTENT_PATTERN.test(trimmed);
+}
+
+/** Higher confidence than the nudge heuristic, which also catches short replies after tools. */
+export function isUnfinishedTurn(text: string): boolean {
+  const trimmed = text.trim();
+  return (
+    !trimmed ||
+    looksLikeIntent(trailingSentence(trimmed)) ||
+    /^(?:うーん|ふむ|hmm|uh)[。.!?]*$/iu.test(trimmed)
+  );
 }
 
 /**
@@ -85,7 +137,7 @@ export function hasPriorToolWork(messages: readonly Msg[]): boolean {
 
 /** Self-contained chat replies that are legitimately complete on their own. */
 const CHAT_COMPLETE_PATTERN =
-  /^(こんにちは|こんばんは|おはよう|はじめまして|ありがとう|ありがとうございます|よろしく|了解|承知|ok|okay|thanks|thank you|hi|hello|hey)/i;
+  /^(?:こんにちは|こんばんは|おはよう|はじめまして|ありがとう|ありがとうございます|よろしく|了解(?:しました|です)?|承知(?:しました|いたしました)?|ok|okay|thanks|thank you|hi|hello|hey)(?:$|[\s、。!！.?,])/i;
 
 /**
  * A turn that neither called a tool nor produced a final answer. To avoid
@@ -103,12 +155,12 @@ export function isEmptyTurn(
   if (isConclusiveAnswer(text)) return false;
   const trimmed = text.trim();
   if (!trimmed) return true;
+  if (looksLikeIntent(trailingSentence(trimmed))) return true;
   if (CHAT_COMPLETE_PATTERN.test(trimmed)) return false;
   if (hasPriorWork) return true;
-  if (looksLikeIntent(trimmed)) return true;
-  // A complete short statement (ends with punctuation) is a real answer; a bare
-  // fragment ("うーん", "ふむ") is not.
-  return !/[。！？.!?]\s*$/.test(trimmed);
+  // A complete short statement (ends with punctuation, quote, paren, or code fence)
+  // is a real answer; a bare fragment ("うーん", "ふむ") is not.
+  return !/(?:[。！？.!?」』）)]|```)\s*$/.test(trimmed);
 }
 
 /**

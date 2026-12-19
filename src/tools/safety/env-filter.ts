@@ -170,6 +170,12 @@ export function buildSafeChildEnv(
   const platform = opts.platform ?? process.platform;
   const caseInsensitive = platform === "win32";
   const extraAllowlist = new Set(opts.extraAllowlist ?? []);
+  // Windows environment variables are case-insensitive, so the extra
+  // allowlist must match case-insensitively there too (`bash_env_allowlist:
+  // ["My_Var"]` must admit a `MY_VAR` entry and vice versa).
+  const extraAllowUpper = caseInsensitive
+    ? new Set([...extraAllowlist].map((k) => k.toUpperCase()))
+    : null;
   const result: NodeJS.ProcessEnv = {};
   const seen = new Set<string>();
 
@@ -178,7 +184,8 @@ export function buildSafeChildEnv(
 
     const upper = key.toUpperCase();
     const doppoKey = upper.startsWith("DOPPO_");
-    const allowOverride = extraAllowlist.has(key);
+    const allowOverride =
+      extraAllowlist.has(key) || (extraAllowUpper?.has(upper) ?? false);
 
     let keep: boolean;
     if (doppoKey) {

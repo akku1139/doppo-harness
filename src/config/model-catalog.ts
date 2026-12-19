@@ -15,15 +15,8 @@ export const EFFORTS = [
   "max",
 ] as const;
 export type ReasoningEffort = (typeof EFFORTS)[number];
-export const ReasoningEffortSchema = z.enum([
-  "none",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-]);
+// Derived directly from EFFORTS so the schema and the list can never drift.
+export const ReasoningEffortSchema = z.enum(EFFORTS);
 
 export function isReasoningEffort(value: unknown): value is ReasoningEffort {
   return (
@@ -80,17 +73,20 @@ const NO_REASONING: Omit<ModelPreset, "id" | "label"> = {
 function preset(
   id: string,
   label: string,
-  opts: Partial<ModelPreset> = {},
+  opts: Omit<Partial<ModelPreset>, "id" | "label"> = {},
 ): ModelPreset {
-  // Clone the shared defaults so mutating one preset's arrays (e.g. a catalog
-  // consumer) can never leak into every other preset.
+  // Clone every array (defaults and caller-supplied alike) so mutating one
+  // preset's arrays can never leak into every other preset or back into a
+  // caller's shared array.
   return {
     ...NO_REASONING,
-    capabilities: [...NO_REASONING.capabilities],
-    supportedEfforts: [...NO_REASONING.supportedEfforts],
     id,
     label,
     ...opts,
+    capabilities: [...(opts.capabilities ?? NO_REASONING.capabilities)],
+    supportedEfforts: [
+      ...(opts.supportedEfforts ?? NO_REASONING.supportedEfforts),
+    ],
   };
 }
 
@@ -98,7 +94,7 @@ function reasoningPreset(
   id: string,
   label: string,
   supportedEfforts: ReasoningEffort[],
-  opts: Partial<ModelPreset> = {},
+  opts: Omit<Partial<ModelPreset>, "id" | "label"> = {},
 ): ModelPreset {
   return {
     ...NO_REASONING,
@@ -110,8 +106,11 @@ function reasoningPreset(
       "none",
       ...supportedEfforts.filter((e, i) => e !== "none" && supportedEfforts.indexOf(e) === i),
     ],
-    // Respect an explicit capability list; otherwise advertise reasoning.
-    capabilities: opts.capabilities ?? [...NO_REASONING.capabilities, "reasoning"],
+    // Respect an explicit capability list (cloned so caller arrays are not
+    // shared); otherwise advertise reasoning.
+    capabilities: opts.capabilities
+      ? [...opts.capabilities]
+      : [...NO_REASONING.capabilities, "reasoning"],
   };
 }
 
@@ -144,6 +143,158 @@ export const PROVIDERS: ProviderPreset[] = [
       }),
     ],
     fallbackModel: preset("custom", "Custom model id", { supportsReasoning: false }),
+  },
+  {
+    id: "opencode-go",
+    label: "OpenCode Go",
+    kind: "cloud",
+    description: "OpenCode Go サブスクリプション（DeepSeek / GLM / Kimi / MiniMax / Qwen / Claude / GPT）",
+    defaultEndpoint: "https://opencode.ai/zen/go/v1",
+    reasoningStyle: "openai",
+    allowCustomModel: true,
+    models: [
+      reasoningPreset("deepseek-v4.1-flash", "DeepSeek V4.1 Flash", [
+        "low",
+        "high",
+        "max",
+      ], { contextWindow: 1_000_000, capabilities: ["chat", "tools", "vision", "reasoning"] }),
+      reasoningPreset("deepseek-v4.1-flash-fast", "DeepSeek V4.1 Flash Fast", [
+        "low",
+        "high",
+        "max",
+      ], { contextWindow: 1_000_000 }),
+      reasoningPreset("deepseek-v4-pro", "DeepSeek V4 Pro", [
+        "high",
+        "max",
+      ], { contextWindow: 1_000_000 }),
+      reasoningPreset("glm-5.4", "GLM-5.4", ["low", "high", "max"], {
+        contextWindow: 1_000_000,
+      }),
+      reasoningPreset("glm-5.3", "GLM-5.3", ["low", "high", "max"], {
+        contextWindow: 1_000_000,
+      }),
+      reasoningPreset("glm-5.3-flash", "GLM-5.3 Flash", ["low", "high", "max"], {
+        contextWindow: 1_000_000,
+      }),
+      reasoningPreset("kimi-k3.1-pro", "Kimi K3.1 Pro", ["low", "high", "max"], {
+        contextWindow: 256_000,
+      }),
+      reasoningPreset("kimi-k3", "Kimi K3", ["max"], {
+        contextWindow: 256_000,
+      }),
+      reasoningPreset("minimax-m4", "MiniMax M4", [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+      ], { contextWindow: 256_000 }),
+      preset("minimax-m3", "MiniMax M3", { contextWindow: 256_000 }),
+      reasoningPreset("qwen4-max", "Qwen4 Max", ["low", "high", "xhigh"], {
+        contextWindow: 256_000,
+      }),
+      reasoningPreset("qwen3.8-max", "Qwen3.8 Max", ["low", "medium", "xhigh"], {
+        contextWindow: 256_000,
+      }),
+      reasoningPreset("claude-haiku-5-5", "Claude Haiku 5.5", [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+      ], { contextWindow: 200_000 }),
+      reasoningPreset("gpt-6-luna", "GPT-6 Luna", [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+      ], { contextWindow: 400_000 }),
+      reasoningPreset("gpt-5.6-luna", "GPT-5.6 Luna", [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+      ], { contextWindow: 400_000 }),
+      reasoningPreset("grok-4.7", "Grok 4.7", [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+      ], { contextWindow: 256_000 }),
+      reasoningPreset("gemini-4-argon", "Gemini 4 Argon", [
+        "low",
+        "medium",
+        "high",
+      ], { contextWindow: 1_000_000 }),
+    ],
+    fallbackModel: reasoningPreset("custom", "Custom model id", [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ]),
+  },
+  {
+    id: "opencode-zen",
+    label: "OpenCode Zen",
+    kind: "cloud",
+    description: "OpenCode Zen / Console 従量課金ゲートウェイ（無料枠モデルあり）",
+    defaultEndpoint: "https://opencode.ai/zen/v1",
+    reasoningStyle: "openai",
+    allowCustomModel: true,
+    models: [
+      reasoningPreset("deepseek-v4.1-flash-free", "DeepSeek V4.1 Flash (Free)", [
+        "low",
+        "high",
+        "max",
+      ], { contextWindow: 1_000_000 }),
+      preset("mimo-v2.6-flash-free", "MiMo V2.6 Flash (Free)", {
+        contextWindow: 256_000,
+      }),
+      preset("big-pickle", "Big Pickle", { contextWindow: 200_000 }),
+      reasoningPreset("claude-opus-4-7", "Claude Opus 4.7", [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+      ], { contextWindow: 200_000 }),
+      reasoningPreset("claude-sonnet-4-6", "Claude Sonnet 4.6", [
+        "low",
+        "medium",
+        "high",
+        "max",
+      ], { contextWindow: 200_000 }),
+      reasoningPreset("claude-haiku-4-5", "Claude Haiku 4.5", [
+        "low",
+        "medium",
+        "high",
+        "max",
+      ], { contextWindow: 200_000 }),
+      reasoningPreset("deepseek-v4.1-flash", "DeepSeek V4.1 Flash", [
+        "low",
+        "high",
+        "max",
+      ], { contextWindow: 1_000_000 }),
+      reasoningPreset("deepseek-v4-pro", "DeepSeek V4 Pro", ["high", "max"], {
+        contextWindow: 1_000_000,
+      }),
+      reasoningPreset("gemini-4-argon", "Gemini 4 Argon", [
+        "low",
+        "medium",
+        "high",
+      ], { contextWindow: 1_000_000 }),
+    ],
+    fallbackModel: reasoningPreset("custom", "Custom model id", [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ]),
   },
   {
     id: "commandcode",
@@ -263,12 +414,32 @@ export const PROVIDERS: ProviderPreset[] = [
   },
   {
     id: "anthropic-compatible",
-    label: "Anthropic",
+    label: "Anthropic (Claude)",
     kind: "cloud",
+    description: "Anthropic 公式 Messages API（Claude Code と同じ Claude モデル群）",
     defaultEndpoint: "https://api.anthropic.com/v1",
     reasoningStyle: "openai",
     allowCustomModel: true,
     models: [
+      reasoningPreset("claude-opus-4-7", "Claude Opus 4.7", [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+      ], { contextWindow: 200_000, capabilities: ["chat", "tools", "vision", "reasoning"] }),
+      reasoningPreset("claude-sonnet-4-6", "Claude Sonnet 4.6", [
+        "low",
+        "medium",
+        "high",
+        "max",
+      ], { contextWindow: 200_000, capabilities: ["chat", "tools", "vision", "reasoning"] }),
+      reasoningPreset("claude-haiku-4-5", "Claude Haiku 4.5", [
+        "low",
+        "medium",
+        "high",
+        "max",
+      ], { contextWindow: 200_000, capabilities: ["chat", "tools", "vision", "reasoning"] }),
       reasoningPreset("claude-sonnet-4-5", "Claude Sonnet 4.5", [
         "low",
         "medium",
@@ -294,7 +465,12 @@ export const PROVIDERS: ProviderPreset[] = [
         "max",
       ], { contextWindow: 200_000 }),
     ],
-    fallbackModel: preset("custom", "Custom model id", { supportsReasoning: false }),
+    fallbackModel: reasoningPreset("custom", "Custom model id", [
+      "low",
+      "medium",
+      "high",
+      "max",
+    ]),
   },
   {
     id: "xai",
@@ -380,6 +556,124 @@ export const PROVIDERS: ProviderPreset[] = [
     fallbackModel: preset("custom", "Custom model id", { supportsReasoning: false }),
   },
   {
+    id: "zai",
+    label: "Z.AI (GLM Coding)",
+    kind: "cloud",
+    description: "Z.AI GLM Coding Plan 専用エンドポイント",
+    defaultEndpoint: "https://api.z.ai/api/coding/paas/v4",
+    reasoningStyle: "openai",
+    allowCustomModel: true,
+    models: [
+      reasoningPreset("glm-5.4", "GLM-5.4", ["low", "high", "max"], {
+        contextWindow: 1_000_000,
+      }),
+      reasoningPreset("glm-5.3", "GLM-5.3", ["low", "high", "max"], {
+        contextWindow: 1_000_000,
+      }),
+      reasoningPreset("glm-5.3-flash", "GLM-5.3 Flash", ["low", "high", "max"], {
+        contextWindow: 1_000_000,
+      }),
+      preset("glm-4.7", "GLM-4.7", { contextWindow: 200_000 }),
+    ],
+    fallbackModel: reasoningPreset("custom", "Custom model id", [
+      "low",
+      "high",
+      "max",
+    ]),
+  },
+  {
+    id: "moonshot",
+    label: "Moonshot (Kimi)",
+    kind: "cloud",
+    description: "Moonshot AI Kimi グローバル API",
+    defaultEndpoint: "https://api.moonshot.ai/v1",
+    reasoningStyle: "openai",
+    allowCustomModel: true,
+    models: [
+      reasoningPreset("kimi-k3.1-pro", "Kimi K3.1 Pro", ["low", "high", "max"], {
+        contextWindow: 256_000,
+      }),
+      reasoningPreset("kimi-k3", "Kimi K3", ["max"], {
+        contextWindow: 256_000,
+      }),
+      preset("kimi-k2.5", "Kimi K2.5", { contextWindow: 256_000 }),
+    ],
+    fallbackModel: reasoningPreset("custom", "Custom model id", [
+      "low",
+      "high",
+      "max",
+    ]),
+  },
+  {
+    id: "minimax",
+    label: "MiniMax",
+    kind: "cloud",
+    description: "MiniMax グローバル API",
+    defaultEndpoint: "https://api.minimax.io/v1",
+    reasoningStyle: "openai",
+    allowCustomModel: true,
+    models: [
+      reasoningPreset("MiniMax-M4", "MiniMax M4", [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+      ], { contextWindow: 256_000 }),
+      preset("MiniMax-M3", "MiniMax M3", { contextWindow: 256_000 }),
+      reasoningPreset("MiniMax-M3.1-Flash", "MiniMax M3.1 Flash", [
+        "low",
+        "medium",
+        "high",
+      ], { contextWindow: 256_000 }),
+    ],
+    fallbackModel: reasoningPreset("custom", "Custom model id", [
+      "low",
+      "medium",
+      "high",
+    ]),
+  },
+  {
+    id: "fireworks",
+    label: "Fireworks AI",
+    kind: "cloud",
+    description: "Fireworks 高速オープンウェイト推論",
+    defaultEndpoint: "https://api.fireworks.ai/inference/v1",
+    reasoningStyle: "openai",
+    allowCustomModel: true,
+    models: [
+      preset("accounts/fireworks/models/deepseek-v3p1", "DeepSeek V3.1", {
+        contextWindow: 163_840,
+      }),
+      preset(
+        "accounts/fireworks/models/qwen3-coder-480b-a35b-instruct",
+        "Qwen3 Coder 480B",
+        { contextWindow: 256_000 },
+      ),
+      preset("accounts/fireworks/models/kimi-k2-instruct", "Kimi K2 Instruct", {
+        contextWindow: 131_072,
+      }),
+    ],
+    fallbackModel: preset("custom", "Custom model id", { supportsReasoning: false }),
+  },
+  {
+    id: "cerebras",
+    label: "Cerebras",
+    kind: "cloud",
+    description: "Cerebras 超高速コーディング推論",
+    defaultEndpoint: "https://api.cerebras.ai/v1",
+    reasoningStyle: "none",
+    allowCustomModel: true,
+    models: [
+      preset("qwen-3-coder-480b", "Qwen3 Coder 480B", {
+        contextWindow: 131_072,
+      }),
+      preset("qwen-3-235b-a22b", "Qwen3 235B", { contextWindow: 131_072 }),
+      preset("llama-3.3-70b", "Llama 3.3 70B", { contextWindow: 128_000 }),
+    ],
+    fallbackModel: preset("custom", "Custom model id", { supportsReasoning: false }),
+  },
+  {
     id: "custom",
     label: "Local / Custom",
     kind: "local",
@@ -399,6 +693,8 @@ export const PROVIDERS: ProviderPreset[] = [
       { id: "ollama", label: "Ollama", endpoint: "http://127.0.0.1:11434/v1" },
       { id: "lmstudio", label: "LM Studio", endpoint: "http://127.0.0.1:1234/v1" },
       { id: "vllm", label: "vLLM", endpoint: "http://127.0.0.1:8000/v1" },
+      { id: "litellm", label: "LiteLLM Proxy", endpoint: "http://127.0.0.1:4000/v1" },
+      { id: "opencode-local", label: "OpenCode Server", endpoint: "http://127.0.0.1:4096/v1" },
     ],
   },
 ];
@@ -409,6 +705,50 @@ export function getProvider(id: string): ProviderPreset | undefined {
 
 export function isProviderId(id: string): boolean {
   return getProvider(id) !== undefined;
+}
+
+/**
+ * Returns candidate environment variable names for a provider's API key,
+ * ordered from most specific to most general. Values read from these env vars
+ * are used in memory only and never persisted to `harness-config.json`.
+ */
+const STANDARD_PROVIDER_ENV_KEYS: Record<string, string[]> = {
+  "opencode-go": ["OPENCODE_API_KEY"],
+  "opencode-zen": ["OPENCODE_API_KEY"],
+  "anthropic-compatible": ["ANTHROPIC_API_KEY"],
+  "openai-compatible": ["OPENAI_API_KEY"],
+  gemini: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+  deepseek: ["DEEPSEEK_API_KEY"],
+  openrouter: ["OPENROUTER_API_KEY"],
+  zai: ["ZAI_API_KEY", "ZHIPU_API_KEY"],
+  moonshot: ["MOONSHOT_API_KEY"],
+  minimax: ["MINIMAX_API_KEY"],
+  fireworks: ["FIREWORKS_API_KEY"],
+  cerebras: ["CEREBRAS_API_KEY"],
+  xai: ["XAI_API_KEY"],
+  groq: ["GROQ_API_KEY"],
+  mistral: ["MISTRAL_API_KEY"],
+  together: ["TOGETHER_API_KEY"],
+};
+
+export function envApiKeyCandidates(providerId: string): string[] {
+  const lower = providerId.trim().toLowerCase();
+  const normalized = lower
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  const names: string[] = [];
+  if (normalized) {
+    names.push(`DOPPO_API_KEY_${normalized}`);
+    if (normalized.endsWith("_COMPATIBLE")) {
+      names.push(`DOPPO_API_KEY_${normalized.slice(0, -"_COMPATIBLE".length)}`);
+    }
+  }
+  for (const std of STANDARD_PROVIDER_ENV_KEYS[lower] ?? []) {
+    if (!names.includes(std)) names.push(std);
+  }
+  names.push("DOPPO_API_KEY");
+  return names;
 }
 
 /**
@@ -513,8 +853,12 @@ export function minimalReasoningEffort(
   if (!provider || provider.reasoningStyle !== "openai") return "none";
   const model = modelForProvider(provider, modelId);
   if (!model || !model.supportsReasoning) return "none";
-  for (const level of ["minimal", "low", "medium", "high"] as const) {
-    if (model.supportedEfforts.includes(level)) return level;
+  // Walk the full ordered effort list so a model supporting only a high tier
+  // (e.g. only "max", like kimi-k3) still gets that level instead of "none".
+  for (const level of EFFORTS) {
+    if (level !== "none" && model.supportedEfforts.includes(level)) {
+      return level;
+    }
   }
   return "none";
 }
@@ -533,6 +877,31 @@ export interface ModelCatalogSnapshot {
     compat_provider: string;
     endpoint_url: string;
     has_key: boolean;
+  };
+}
+
+function cloneModelPreset(preset: ModelPreset): ModelPreset {
+  return {
+    ...preset,
+    supportedEfforts: [...preset.supportedEfforts],
+    capabilities: [...preset.capabilities],
+  };
+}
+
+function cloneLocalPreset(preset: LocalPreset): LocalPreset {
+  return { ...preset };
+}
+
+function cloneProvider(provider: ProviderPreset): ProviderPreset {
+  return {
+    ...provider,
+    models: provider.models.map(cloneModelPreset),
+    ...(provider.fallbackModel !== undefined
+      ? { fallbackModel: cloneModelPreset(provider.fallbackModel) }
+      : {}),
+    ...(provider.localPresets !== undefined
+      ? { localPresets: provider.localPresets.map(cloneLocalPreset) }
+      : {}),
   };
 }
 
@@ -556,9 +925,24 @@ export function catalogSnapshot(current: {
   }
   if (apiKey.length > 0) connected.add(provider);
 
+  // `has_key` mirrors `resolveEffectiveApiKey`: a stored `api_key`, a stored
+  // per-provider key, or an ambient env key for this provider all count —
+  // not just `api_key`.
+  const storedProviderKey = current.provider_keys?.[provider];
+  const hasEnvKey = envApiKeyCandidates(provider).some(
+    (name) => (process.env[name] ?? "").trim().length > 0,
+  );
+  const hasKey =
+    apiKey.length > 0 ||
+    (typeof storedProviderKey === "string" &&
+      storedProviderKey.trim().length > 0) ||
+    hasEnvKey;
+
   return {
     efforts: [...EFFORTS],
-    providers: PROVIDERS,
+    // Deep clones so a consumer mutating the snapshot can never reach the
+    // global PROVIDERS catalog.
+    providers: PROVIDERS.map(cloneProvider),
     connectedProviders: [...connected],
     current: {
       provider,
@@ -572,7 +956,7 @@ export function catalogSnapshot(current: {
       supportedEfforts: supportedEffortsFor(provider, model, compatProvider),
       compat_provider: compatProvider,
       endpoint_url: current.endpoint_url ?? "",
-      has_key: apiKey.length > 0,
+      has_key: hasKey,
     },
   };
 }

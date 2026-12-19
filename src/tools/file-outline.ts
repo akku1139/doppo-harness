@@ -4,7 +4,8 @@ import { createRequire } from "node:module";
 import { z } from "zod";
 import type tsTypes from "typescript";
 import type { HarnessTool } from "./registry.js";
-import { resolveReadPath } from "./safety/read-paths.js";
+import { resolveReadablePathWithRoot } from "./safety/read-paths.js";
+import { readBlockedReason } from "./safety/sensitive-paths.js";
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_SYMBOLS = 200;
@@ -162,7 +163,7 @@ function extractTsSymbols(
         startLine: startLineOf(sf, stmt),
         endLine: endLineOf(sf, stmt),
         label: `${exportPrefix(info)}${info.isAbstract ? "abstract " : ""}class ${name}`,
-        children: children.length > 0 ? children : undefined,
+        ...(children.length > 0 ? { children } : {}),
       });
       continue;
     }
@@ -228,17 +229,32 @@ function extractTsSymbols(
   return symbols;
 }
 
-function findBraceBlockEnd(lines: readonly string[], startIndex: number): number {
-  let depth = 0;
-  let seenBrace = false;
+/**
+ * Single-pass O(N) brace-matching index, built once per file, replacing the
+ * former O(N²) per-line rescan (15,000 unclosed braces used to take ~18s).
+ *
+ * `result[i]` holds the 0-based line where the block of the FIRST brace
+ * opening at (or after) line `i` closes, or -1 when no such brace exists —
+ * mirroring the old `findBraceBlockEnd(lines, i)` conventions: unclosed
+ * braces resolve to the last line, and a query with no following brace
+ * resolves to the query line itself. Strings and comments are respected
+ * (block comments span lines; quoted/template state is per-line).
+ */
+function buildBraceEndIndex(lines: readonly string[]): number[] {
+  const n = lines.length;
+  const firstBraceEndAt = new Array<number>(n).fill(-1);
+  // Stack of open braces; a negative entry `-(i+1)` marks "first brace on
+  // line i" whose close line must be recorded for queries hitting line i.
+  const openStack: number[] = [];
   let inBlockComment = false;
 
-  for (let i = startIndex; i < lines.length; i++) {
+  for (let i = 0; i < n; i++) {
     const line = lines[i]!;
     let inSingle = false;
     let inDouble = false;
     let inTemplate = false;
     let inLineComment = false;
+    let openedThisLine = false;
 
     for (let j = 0; j < line.length; j++) {
       const ch = line[j]!;
@@ -291,27 +307,49 @@ function findBraceBlockEnd(lines: readonly string[], startIndex: number): number
         continue;
       }
       if (ch === "{") {
-        depth++;
-        seenBrace = true;
+        openStack.push(openedThisLine ? i : -(i + 1));
+        openedThisLine = true;
       } else if (ch === "}") {
-        depth--;
-        if (seenBrace && depth <= 0) return i;
+        const top = openStack.pop();
+        if (top !== undefined && top < 0) {
+          firstBraceEndAt[-top - 1] = i;
+        }
       }
     }
   }
 
-  return seenBrace ? lines.length - 1 : startIndex;
+  // Braces that never close extend to the last line.
+  for (const top of openStack) {
+    if (top < 0) {
+      firstBraceEndAt[-top - 1] = n - 1;
+    }
+  }
+  // Fill each line without its own brace with the next line's answer so any
+  // query resolves to the first brace at or after it.
+  for (let i = n - 2; i >= 0; i--) {
+    if (firstBraceEndAt[i] === -1) {
+      firstBraceEndAt[i] = firstBraceEndAt[i + 1] ?? -1;
+    }
+  }
+  return firstBraceEndAt;
+}
+
+/** Query side of `buildBraceEndIndex`: end line (0-based) of the block from line `i`. */
+function braceBlockEndAt(index: readonly number[], i: number): number {
+  const end = index[i];
+  return end === undefined || end === -1 ? i : end;
 }
 
 function extractTsFallback(lines: readonly string[]): OutlineSymbol[] {
   const symbols: OutlineSymbol[] = [];
+  const braceIndex = buildBraceEndIndex(lines);
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
     if (/^\s/.test(line)) continue;
     const text = line.trim();
     if (!text || text.startsWith("//") || text.startsWith("/*")) continue;
-    const endLine = findBraceBlockEnd(lines, i) + 1;
+    const endLine = braceBlockEndAt(braceIndex, i) + 1;
 
     const fn = /^(export\s+(?:default\s+)?)?(async\s+)?function\s+([A-Za-z0-9_$]+)\s*\(([^)]*)\)/.exec(text);
     if (fn) {
@@ -464,7 +502,7 @@ function extractPython(lines: readonly string[]): OutlineSymbol[] {
         startLine: i + 1,
         endLine: endIndex + 1,
         label: `class ${cls[1]}`,
-        children: children.length > 0 ? children : undefined,
+        ...(children.length > 0 ? { children } : {}),
       });
       continue;
     }
@@ -486,12 +524,13 @@ function extractPython(lines: readonly string[]): OutlineSymbol[] {
 
 function extractGo(lines: readonly string[]): OutlineSymbol[] {
   const symbols: OutlineSymbol[] = [];
+  const braceIndex = buildBraceEndIndex(lines);
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
     if (/^\s/.test(line)) continue;
     const text = line.trim();
-    const endLine = findBraceBlockEnd(lines, i) + 1;
+    const endLine = braceBlockEndAt(braceIndex, i) + 1;
 
     const fn = /^func\s*(?:\(([^)]*)\)\s*)?([A-Za-z_]\w*)\s*(\([^)]*\))?/.exec(text);
     if (fn) {
@@ -531,6 +570,7 @@ function extractGo(lines: readonly string[]): OutlineSymbol[] {
 
 function extractRust(lines: readonly string[]): OutlineSymbol[] {
   const symbols: OutlineSymbol[] = [];
+  const braceIndex = buildBraceEndIndex(lines);
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
@@ -539,7 +579,7 @@ function extractRust(lines: readonly string[]): OutlineSymbol[] {
     const pubMatch = /^(pub(?:\([^)]*\))?\s+)?/.exec(text);
     const pub = pubMatch?.[1] ?? "";
     const rest = text.slice(pub.length);
-    const endLine = findBraceBlockEnd(lines, i) + 1;
+    const endLine = braceBlockEndAt(braceIndex, i) + 1;
 
     const fn = /^(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?fn\s+([A-Za-z_]\w*)\s*\(([^)]*)\)/.exec(rest);
     if (fn) {
@@ -670,7 +710,11 @@ export function extractFileOutline(
     return `${filePath} (${totalLines} lines, 0 symbols)\n(no symbols found)`;
   }
 
-  const limit = Math.max(1, Math.floor(maxSymbols));
+  // Guard against NaN / non-finite inputs: Math.max(1, NaN) is NaN, which
+  // would silently make `slice` return zero symbols.
+  const rawLimit = Math.floor(maxSymbols);
+  const limit =
+    Number.isFinite(rawLimit) && rawLimit >= 1 ? rawLimit : DEFAULT_MAX_SYMBOLS;
   const shown = symbols.slice(0, limit);
   const output = [
     `${filePath} (${totalLines} lines, ${shown.length}/${symbols.length} symbols)`,
@@ -682,7 +726,7 @@ export function extractFileOutline(
 }
 
 const FileOutlineInputSchema = z.object({
-  path: z.string().min(1),
+  path: z.string().trim().min(1).max(1024),
   max_symbols: z.number().int().min(1).max(500).optional(),
 });
 
@@ -695,7 +739,17 @@ export function createFileOutlineTool(): HarnessTool<FileOutlineInput> {
       "ファイルの構造アウトライン（関数・クラス・メソッド・インターフェース・型・export・見出し）を1始まりの行範囲付きで返す。大きなファイル全体を読まずに read_file(offset, limit) で目的の箇所へ直接ジャンプできる。",
     inputSchema: FileOutlineInputSchema,
     async execute(args, ctx) {
-      const src = resolveReadPath(ctx.rootDir, ctx.session.extraDirs, args.path);
+      const { absPath: src, matchedRoot } = resolveReadablePathWithRoot(
+        ctx,
+        args.path,
+      );
+
+      // Outlines of sensitive files (.git internals, dotenv secrets, ...)
+      // must never surface, wherever the file lives.
+      const blocked = readBlockedReason(src, matchedRoot);
+      if (blocked) {
+        return { ok: false, output: `ERROR: ${blocked}` };
+      }
 
       const stat = await fs.stat(src);
       if (stat.size > MAX_FILE_BYTES) {

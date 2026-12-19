@@ -101,14 +101,92 @@ export function resolveRunStatus(event, opts) {
       return opts && opts.hasError
         ? { state: "error", label: "エラー" }
         : { state: "idle", label: "待機中" };
-    case "notice":
-      if (String(event.text || "").includes("停止")) {
+    case "notice": {
+      const text = String(event.text || "").trim();
+      if (
+        text === "停止しました" ||
+        /^最大ターン数\s*\(\d+\)\s*に達したため停止しました$/.test(text) ||
+        /^\[Auto-Continue\].*停止しました/.test(text)
+      ) {
         return { state: "idle", label: "停止" };
       }
       return null;
+    }
     default:
       return null;
   }
+}
+
+/**
+ * Computes the composer TODO bar's display state from both the task list and
+ * the parent GOAL status. Strictly refuses to show "すべてのタスクが完了しました"
+ * or a green "done" indicator while `goalStatus` is `"working"` or `"blocked"`
+ * (for example, right after the Auditor rejects completion and resets the goal
+ * back to `"working"`).
+ *
+ * @param {Array<{ status?: string, title?: string }> | null | undefined} tasks
+ * @param {string | null | undefined} goalStatus
+ */
+export function resolveTodoBarState(tasks, goalStatus) {
+  const list = Array.isArray(tasks) ? tasks : [];
+  const total = list.length;
+  const done = list.filter((t) => t && t.status === "done").length;
+  const allTasksDone = total > 0 && done === total;
+  const doing = list.find((t) => t && t.status === "doing");
+  const normalizedGoalStatus =
+    typeof goalStatus === "string" ? goalStatus.trim().toLowerCase() : "";
+
+  if (allTasksDone && normalizedGoalStatus === "working") {
+    return {
+      total,
+      done,
+      allTasksDone,
+      showCompleted: false,
+      label: "タスク完了・検証/作業継続中",
+      dotState: "doing",
+      fillState: "active",
+    };
+  }
+  if (allTasksDone && normalizedGoalStatus === "blocked") {
+    return {
+      total,
+      done,
+      allTasksDone,
+      showCompleted: false,
+      label: "ブロック中",
+      dotState: "idle",
+      fillState: "active",
+    };
+  }
+  if (allTasksDone) {
+    return {
+      total,
+      done,
+      allTasksDone,
+      showCompleted: true,
+      label: "すべてのタスクが完了しました",
+      dotState: "done",
+      fillState: "done",
+    };
+  }
+  return {
+    total,
+    done,
+    allTasksDone: false,
+    showCompleted: false,
+    label: doing ? doing.title || "進行中のタスク" : "",
+    dotState: doing ? "doing" : "idle",
+    fillState: "active",
+  };
+}
+
+export function formatUsd(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return "—";
+  if (n === 0) return "$0.00";
+  if (n < 0.01) return "<$0.01";
+  if (n >= 1000) return `$${(n / 1000).toFixed(1)}k`;
+  return `$${n.toFixed(2)}`;
 }
 
 if (typeof window !== "undefined") {
@@ -116,6 +194,8 @@ if (typeof window !== "undefined") {
     formatCompactTokens,
     computeCacheStats,
     formatTokenBadge,
+    formatUsd,
     resolveRunStatus,
+    resolveTodoBarState,
   };
 }

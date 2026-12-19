@@ -110,7 +110,7 @@
 
         <div class="topbar-spacer"></div>
 
-        <div class="badge-row">
+        <div class="badge-row topbar-metrics">
           <span class="badge badge-clickable" id="badgeModel" role="button" tabindex="0" title="モデル（クリックでモデル設定を開く）" aria-label="モデル設定を開く">
             <i data-lucide="cpu" width="12" height="12"></i>
             <span class="badge-value" id="badgeModelText">-</span>
@@ -123,14 +123,9 @@
             <span class="badge-value accent num" id="badgeTokensText">0</span>
             <span class="badge-label">tok</span>
             <span class="badge-cache" id="badgeCacheText"></span>
-            <span class="badge-tooltip" id="badgeTokensTip" role="tooltip">
-              <span class="tt-row"><span class="tt-label">入力合計</span><span class="tt-value" id="ttInput">0</span></span>
-              <span class="tt-row"><span class="tt-label">出力合計</span><span class="tt-value" id="ttOutput">0</span></span>
-              <span class="tt-row"><span class="tt-label">キャッシュヒット</span><span class="tt-value" id="ttCache">—</span></span>
-              <span class="tt-row"><span class="tt-label">キャッシュ率</span><span class="tt-value" id="ttCacheRate">—</span></span>
-              <span class="tt-row"><span class="tt-label">実質新規入力</span><span class="tt-value" id="ttNewInput">0</span></span>
-              <span class="tt-row tt-total"><span class="tt-label">合計</span><span class="tt-value" id="ttTotal">0</span></span>
-            </span>
+          </span>
+          <span class="badge badge-cost hidden" id="badgeCost" title="概算コスト（USD / JPY）">
+            <span class="badge-value num" id="badgeCostText">$0.00</span>
           </span>
           <span class="badge" id="badgeCircuit" data-state="ok" title="サーキットブレーカー">
             <i data-lucide="shield-check" width="12" height="12"></i>
@@ -152,6 +147,17 @@
         <button class="icon-btn" id="toggleInspectorBtn" type="button" title="右パネル開閉" aria-label="右パネルを開閉" aria-controls="inspectorPane" aria-pressed="false" aria-expanded="false">
           <i data-lucide="panel-right" width="16" height="16"></i>
         </button>
+
+        <!-- Moved out of .topbar-metrics so overflow:hidden cannot clip it -->
+        <span class="badge-tooltip" id="badgeTokensTip" role="tooltip">
+          <span class="tt-row"><span class="tt-label">入力合計</span><span class="tt-value" id="ttInput">0</span></span>
+          <span class="tt-row"><span class="tt-label">出力合計</span><span class="tt-value" id="ttOutput">0</span></span>
+          <span class="tt-row"><span class="tt-label">キャッシュヒット</span><span class="tt-value" id="ttCache">—</span></span>
+          <span class="tt-row"><span class="tt-label">キャッシュ率</span><span class="tt-value accent" id="ttCacheRate">—</span></span>
+          <span class="tt-row"><span class="tt-label">実質新規入力</span><span class="tt-value" id="ttNewInput">0</span></span>
+          <span class="tt-row"><span class="tt-label">概算コスト</span><span class="tt-value" id="ttCost">—</span></span>
+          <span class="tt-row tt-total"><span class="tt-label">合計</span><span class="tt-value" id="ttTotal">0</span></span>
+        </span>
       </header>
 
       <section class="timeline" id="log">
@@ -202,6 +208,12 @@
       <footer class="composer-wrap">
         <div class="composer">
           <div class="composer-tools-menu hidden" id="composerToolsMenu" role="group" aria-label="ツールとワークスペース">
+            <button class="composer-tool-row" id="composerAttachBtn" type="button" title="画像を添付（貼り付け / ドロップも可）">
+              <i data-lucide="image-plus" width="14" height="14"></i>
+              <span class="composer-tool-label">画像を添付</span>
+              <span class="composer-tool-meta">PNG · JPG · WebP</span>
+            </button>
+            <input class="sr-only" id="composerImageInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple tabindex="-1" aria-hidden="true">
             <button class="ws-trigger composer-tool-row" id="workspaceTriggerBtn" type="button" aria-haspopup="true" aria-controls="workspaceMenu" title="作業プロジェクトを切り替え">
               <i data-lucide="folder-git-2" width="14" height="14"></i>
               <span class="composer-tool-label">Workspace</span>
@@ -273,6 +285,11 @@
           </div>
 
           <div class="composer-box">
+            <div class="composer-steer hidden" id="composerSteer" role="status" aria-live="polite">
+              <span class="composer-steer-dot" aria-hidden="true"></span>
+              <span id="composerSteerText">実行中 — 入力して送信すると次のターンへ割り込みます</span>
+            </div>
+            <div class="composer-attachments hidden" id="composerAttachments" aria-label="添付画像"></div>
             <div class="composer-row">
               <button class="composer-plus-btn" id="composerPlusBtn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="composerToolsMenu" title="ワークスペース・ツール設定" aria-label="ワークスペースとツールを開く">
                 <i data-lucide="plus" width="18" height="18"></i>
@@ -360,11 +377,16 @@
       <div class="inspector-panel" id="panelScratchpad">
         <div class="memory-editor">
           <div class="scratch-head">
-            <span class="scratch-title">Project Memory</span>
+            <div class="memory-scope-bar" role="tablist" aria-label="メモリ範囲">
+              <button class="memory-scope-btn" id="memoryScopeProject" type="button" role="tab" aria-selected="true" data-active="true">Project</button>
+              <button class="memory-scope-btn" id="memoryScopeGlobal" type="button" role="tab" aria-selected="false" data-active="false">Global</button>
+            </div>
             <span class="scratch-time" id="memoryMeta">—</span>
           </div>
+          <div class="memory-topics-bar hidden" id="memoryTopicsBar" aria-label="メモリトピック"></div>
+          <div class="memory-rules-bar hidden" id="memoryRulesBar"></div>
           <textarea class="memory-textarea" id="memoryEditor" rows="10"
-            placeholder="プロジェクト横断の永続メモリ（ビルド/テストコマンド・設計ルール・過去のハマりどころ…）"></textarea>
+            placeholder="永続メモリ（ビルド/テストコマンド・設計ルール・過去のハマりどころ・ユーザー方針…）"></textarea>
           <div class="memory-actions">
             <button class="mini-btn" id="memorySaveBtn" type="button">Save</button>
             <button class="mini-btn" id="memoryReloadBtn" type="button">Reload</button>
@@ -393,6 +415,14 @@
         </div>
         <div class="files-empty" id="filesEmpty">保留中の変更はありません。</div>
         <div class="files-list" id="filesList"></div>
+
+        <section class="checkpoints-section" id="checkpointsSection" aria-labelledby="checkpointsTitle">
+          <div class="changes-toolbar checkpoints-toolbar">
+            <span class="changes-title" id="checkpointsTitle">Checkpoints / Rollback</span>
+          </div>
+          <div class="checkpoints-empty" id="checkpointsEmpty">チェックポイントはまだありません。</div>
+          <div class="checkpoints-list" id="checkpointsList"></div>
+        </section>
       </div>
 
       <div class="inspector-panel hidden" id="panelModel">
@@ -539,7 +569,29 @@
             </div>
           </div>
           <div class="field span-2">
-            <label class="field-label" for="sys">System Prompt（プロンプトキャッシュ用に固定）</label>
+            <div class="checkbox-row">
+              <div>
+                <div class="cr-title">Auto-Memory</div>
+                <div class="cr-desc">タスク完了時や圧縮前に、確認済みコマンド・設計判断・方針を永続メモリへ自動抽出します</div>
+              </div>
+              <input id="autoMemory" type="checkbox">
+            </div>
+          </div>
+          <div class="field span-2">
+            <div class="checkbox-row">
+              <div>
+                <div class="cr-title">匿名利用統計（Telemetry）</div>
+                <div class="cr-desc">バージョン・OS・匿名実行回数のみ送信（APIキー・プロンプト・コード・ファイルパスは一切送信しません。DOPPO_NO_TELEMETRY=1 でも無効化可）</div>
+              </div>
+              <input id="telemetryToggle" type="checkbox">
+            </div>
+          </div>
+          <div class="field span-2">
+            <label class="field-label" for="sysAppend">System Prompt Append（既定プロンプトを維持したまま個人ルールを追記）</label>
+            <textarea class="textarea" id="sysAppend" rows="3" placeholder="例: 常に簡潔な日本語で回答し、変更前に影響範囲を1行で述べる"></textarea>
+          </div>
+          <div class="field span-2">
+            <label class="field-label" for="sys">System Prompt（ベース上書き・プロンプトキャッシュ用に固定）</label>
             <textarea class="textarea" id="sys" rows="4"></textarea>
           </div>
         </div>

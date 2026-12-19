@@ -9,7 +9,7 @@ import {
 const MAX_SKILL_FILE_BYTES = 512 * 1024;
 
 const ReadSkillInputSchema = z.object({
-  name: z.string().min(1),
+  name: z.string().trim().min(1).max(200),
 });
 
 type ReadSkillInput = z.infer<typeof ReadSkillInputSchema>;

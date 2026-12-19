@@ -1,7 +1,11 @@
 import { findRecentTurnsSplitIndex } from "./session.js";
 import { sanitizeToolPairing } from "./message-integrity.js";
 import { buildGoalContextBlock } from "./goal-store.js";
-import { summarizeMemory } from "./memory-store.js";
+import {
+  GLOBAL_MEMORY_INLINE_LIMIT,
+  formatTopicIndex,
+  summarizeMemory,
+} from "./memory-store.js";
 import {
   markEphemeralContextMessage,
   type ContextProvider,
@@ -42,35 +46,65 @@ export function estimateTokens(
   messages: readonly Msg[],
   systemPrompt = "",
 ): number {
-  let total = systemPrompt ? estimateStringTokens(systemPrompt) : 0;
-  for (const m of messages) {
-    total += 4; // per-message framing overhead
-    switch (m.role) {
-      case "system":
-        total += estimateStringTokens(m.content);
-        break;
-      case "user":
-        total += estimateStringTokens(m.content);
-        if (m.images && m.images.length > 0) {
-          total += m.images.length * IMAGE_TOKENS_ESTIMATE;
-        }
-        break;
-      case "assistant":
-        if (m.content) total += estimateStringTokens(m.content);
-        if (m.reasoning) total += estimateStringTokens(m.reasoning);
-        for (const c of m.calls) {
-          total += estimateStringTokens(c.name) + estimateStringTokens(c.arguments);
-        }
-        break;
-      case "tool":
-        total += estimateStringTokens(m.name) + estimateStringTokens(m.output);
-        if (m.images && m.images.length > 0) {
-          total += m.images.length * IMAGE_TOKENS_ESTIMATE;
-        }
-        break;
+  return sumMessageTokens(messages, systemPrompt, estimateMessageTokens);
+}
+
+/** Reuses estimates across turns for messages that are immutable after insertion. */
+export function createTokenEstimator(): (
+  messages: readonly Msg[],
+  systemPrompt: string,
+) => number {
+  const cache = new WeakMap<Msg, number>();
+  const cachedEstimate = (message: Msg): number => {
+    let tokens = cache.get(message);
+    if (tokens === undefined) {
+      tokens = estimateMessageTokens(message);
+      cache.set(message, tokens);
     }
+    return tokens;
+  };
+  return (messages, systemPrompt) => sumMessageTokens(messages, systemPrompt, cachedEstimate);
+}
+
+function sumMessageTokens(
+  messages: readonly Msg[],
+  systemPrompt: string,
+  estimateMessage: (message: Msg) => number,
+): number {
+  let total = estimateStringTokens(systemPrompt);
+  for (const m of messages) {
+    total += estimateMessage(m);
   }
-  return Math.ceil(total);
+  return total;
+}
+
+function estimateMessageTokens(m: Msg): number {
+  let total = 4; // per-message framing overhead
+  switch (m.role) {
+    case "system":
+      total += estimateStringTokens(m.content);
+      break;
+    case "user":
+      total += estimateStringTokens(m.content);
+      if (m.images && m.images.length > 0) {
+        total += m.images.length * IMAGE_TOKENS_ESTIMATE;
+      }
+      break;
+    case "assistant":
+      if (m.content) total += estimateStringTokens(m.content);
+      if (m.reasoning) total += estimateStringTokens(m.reasoning);
+      for (const c of m.calls) {
+        total += estimateStringTokens(c.name) + estimateStringTokens(c.arguments);
+      }
+      break;
+    case "tool":
+      total += estimateStringTokens(m.name) + estimateStringTokens(m.output);
+      if (m.images && m.images.length > 0) {
+        total += m.images.length * IMAGE_TOKENS_ESTIMATE;
+      }
+      break;
+  }
+  return total;
 }
 
 /**
@@ -206,38 +240,83 @@ export function buildCompactionUserPrompt(
   return lines.join("\n");
 }
 
+function countNewlines(chars: string[], from: number, to: number): number {
+  let count = 0;
+  for (let i = from; i < to; i++) {
+    if (chars[i] === "\n") count += 1;
+  }
+  return count;
+}
+
 /**
- * Truncates long tool outputs preserving 60% head and 40% tail on codepoint boundaries.
+ * Truncates long tool outputs preserving 60% head and 40% tail on codepoint
+ * boundaries — and, whenever a budget window contains a newline, snaps both
+ * cut points to line boundaries so a line-numbered `read_file` result never
+ * ends (or resumes) mid-line. Text without usable newlines falls back to the
+ * raw codepoint cut, matching the previous behavior.
  */
 export function truncateHeadTail(
   text: string,
   maxChars = DEFAULT_MAX_OUTPUT_CHARS,
 ): { text: string; truncated: boolean } {
-  const chars = Array.from(text);
   // A zero/negative (or non-finite) limit has no room for any content; without
   // this guard the head/tail slices go negative and the "omitted" count can
   // exceed the original length, making the result grow instead of shrink.
   const limit = Number.isFinite(maxChars) ? Math.max(0, Math.floor(maxChars)) : 0;
+  if (limit === 0) {
+    return { text: "", truncated: text.length > 0 };
+  }
+  // Fast path: UTF-16 length is an upper bound on the codepoint count, so a
+  // string under the limit needs no array allocation at all.
+  if (text.length <= limit) {
+    return { text, truncated: false };
+  }
+  const chars = Array.from(text);
   if (chars.length <= limit) {
     return { text, truncated: false };
   }
-  if (limit === 0) {
-    return { text: "", truncated: true };
+  const maxMarkerLength = ("\n…(" + chars.length + " 文字省略)…\n").length;
+  let budget = limit - maxMarkerLength;
+  while (budget > 1) {
+    const headLen = Math.max(1, Math.floor(budget * 0.6));
+    const tailLen = budget - headLen;
+
+    // Snap to complete lines when the windows can retain content.
+    let headEndIdx = headLen;
+    for (let i = headLen - 1; i > 0; i--) {
+      if (chars[i] === "\n") {
+        headEndIdx = i;
+        break;
+      }
+    }
+    let tailStartIdx = chars.length - tailLen;
+    for (let i = tailStartIdx; i < chars.length - 1; i++) {
+      if (chars[i] === "\n") {
+        tailStartIdx = i + 1;
+        break;
+      }
+    }
+
+    const omitted = tailStartIdx - headEndIdx;
+    const lineCount = headEndIdx < headLen && tailStartIdx > chars.length - tailLen
+      ? countNewlines(chars, headEndIdx, tailStartIdx) - 1
+      : 0;
+    const marker = lineCount > 0
+      ? "\n…(" + omitted + " 文字 / " + lineCount + " 行省略)…\n"
+      : "\n…(" + omitted + " 文字省略)…\n";
+    const excess = chars.length - omitted + marker.length - limit;
+    if (excess <= 0) {
+      return {
+        text: chars.slice(0, headEndIdx).join("") + marker + chars.slice(tailStartIdx).join(""),
+        truncated: true,
+      };
+    }
+    budget -= excess;
   }
-  const headLen = Math.floor(limit * 0.6);
-  const tailLen = limit - headLen;
-  const omitted = chars.length - limit;
-  const head = chars.slice(0, headLen).join("");
-  const tail = chars.slice(chars.length - tailLen).join("");
-  const formatted = `${head}\n…(${omitted} 文字省略)…\n${tail}`;
-  // Never grow the string when limit is too small for the omission marker.
-  if (Array.from(formatted).length >= chars.length) {
-    return { text: chars.slice(0, limit).join(""), truncated: true };
-  }
-  return {
-    text: formatted,
-    truncated: true,
-  };
+
+  // Tiny limits cannot fit both a marker and content.
+  const lastNewline = chars.lastIndexOf("\n", limit - 1);
+  return { text: chars.slice(0, lastNewline > 0 ? lastNewline : limit).join(""), truncated: true };
 }
 
 export class ScratchpadContextProvider implements ContextProvider {
@@ -267,6 +346,10 @@ export class RuntimeContextProvider implements ContextProvider {
     if (rt.workspacePath) {
       const label = rt.workspaceName ? `${rt.workspaceName} (${rt.workspacePath})` : rt.workspacePath;
       lines.push(`- ワークスペース: ${label}`);
+    }
+    if (rt.workspaceSourcePath) {
+      lines.push(`- 反映先の元フォルダー: ${rt.workspaceSourcePath}`);
+      lines.push("変更報告では作業フォルダーと元フォルダーを示し、元フォルダーへの反映は結果を確認できた場合にだけ報告してください。");
     }
     if (rt.task && rt.task.trim()) {
       const task = rt.task.trim().replace(/\s+/g, " ");
@@ -306,13 +389,60 @@ export class MemoryContextProvider implements ContextProvider {
   readonly name = "memory";
 
   provide(session: SessionState): string | null {
-    const memory = session.projectMemory ?? "";
-    if (!memory.trim()) return null;
-    const index = summarizeMemory(memory);
-    if (index === memory.trim()) {
-      return `<project-memory>\n${memory.trim()}\n</project-memory>`;
+    const blocks: string[] = [];
+
+    const globalMemory = (session.globalMemory ?? "").trim();
+    const globalTopics = session.globalMemoryTopics ?? [];
+    if (globalMemory || globalTopics.length > 0) {
+      const globalSummary = globalMemory
+        ? summarizeMemory(globalMemory, GLOBAL_MEMORY_INLINE_LIMIT)
+        : "";
+      const isGlobalIndexed = Boolean(globalMemory && globalSummary !== globalMemory);
+      const parts: string[] = [];
+      if (globalSummary) parts.push(globalSummary);
+      if (globalTopics.length > 0) {
+        parts.push(`[topics (global)]\n${formatTopicIndex(globalTopics, "global")}`);
+      }
+      blocks.push(
+        isGlobalIndexed
+          ? `<global-memory index>\n${parts.join("\n\n")}\n</global-memory>`
+          : `<global-memory>\n${parts.join("\n\n")}\n</global-memory>`,
+      );
     }
-    return `<project-memory index>\n${index}\n</project-memory>`;
+
+    const memory = (session.projectMemory ?? "").trim();
+    const projectTopics = session.projectMemoryTopics ?? [];
+    if (memory || projectTopics.length > 0) {
+      const index = memory ? summarizeMemory(memory) : "";
+      const isIndexed = Boolean(memory && index !== memory);
+      const parts: string[] = [];
+      if (index) parts.push(index);
+      if (projectTopics.length > 0) {
+        parts.push(`[topics (project)]\n${formatTopicIndex(projectTopics, "project")}`);
+      }
+      blocks.push(
+        isIndexed
+          ? `<project-memory index>\n${parts.join("\n\n")}\n</project-memory>`
+          : `<project-memory>\n${parts.join("\n\n")}\n</project-memory>`,
+      );
+    }
+
+    return blocks.length > 0 ? blocks.join("\n\n") : null;
+  }
+}
+
+/**
+ * Injects repository-local instruction files (`AGENTS.md`, `CLAUDE.md`,
+ * `.doppo/rules.md`, etc.) at the message tail only so switching workspaces
+ * never invalidates the static system prompt prefix cache.
+ */
+export class ProjectRulesContextProvider implements ContextProvider {
+  readonly name = "project-rules";
+
+  provide(session: SessionState): string | null {
+    const rules = (session.projectRules ?? "").trim();
+    if (!rules) return null;
+    return `<project-rules>\n${rules}\n</project-rules>`;
   }
 }
 
@@ -362,6 +492,7 @@ export class ContextManager {
         new ScratchpadContextProvider(),
         new RuntimeContextProvider(),
         new GoalContextProvider(),
+        new ProjectRulesContextProvider(),
         new MemoryContextProvider(),
         new SkillContextProvider(),
       ];

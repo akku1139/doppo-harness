@@ -1,16 +1,19 @@
 import fs from "node:fs/promises";
 import { z } from "zod";
 import type { HarnessTool } from "./registry.js";
-import { resolveReadPath } from "./safety/read-paths.js";
+import { resolveReadablePathWithRoot } from "./safety/read-paths.js";
 import { normalizeFsPath } from "./safety/path-utils.js";
+import { readBlockedReason } from "./safety/sensitive-paths.js";
 
 const DEFAULT_MAX_LINES = 2000;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
+/** Strict cap on the returned text so one call cannot flood the context. */
+export const READ_FILE_MAX_OUTPUT_CHARS = 200_000;
 
 const ReadFileInputSchema = z.object({
-  path: z.string().min(1),
-  offset: z.number().int().min(1).optional(),
-  limit: z.number().int().min(1).optional(),
+  path: z.string().trim().min(1).max(1024),
+  offset: z.number().int().min(1).max(10_000_000).optional(),
+  limit: z.number().int().min(1).max(100_000).optional(),
 });
 
 type ReadFileInput = z.infer<typeof ReadFileInputSchema>;
@@ -21,7 +24,9 @@ type ReadFileInput = z.infer<typeof ReadFileInputSchema>;
  *
  * Oversized files and binary files (containing NUL bytes) are rejected before
  * their bytes are materialized as a string, so the model never pulls a huge or
- * non-text blob into its context by accident.
+ * non-text blob into its context by accident. The returned text is hard-capped
+ * at `READ_FILE_MAX_OUTPUT_CHARS` characters; only the lines actually shown
+ * count as "read" for the read-before-edit guard.
  */
 export function createReadFileTool(): HarnessTool<ReadFileInput> {
   return {
@@ -30,7 +35,15 @@ export function createReadFileTool(): HarnessTool<ReadFileInput> {
       "ファイルを行番号付き（N | 内容）で読む。大きなファイルは offset / limit で範囲指定。",
     inputSchema: ReadFileInputSchema,
     async execute(args, ctx) {
-      const src = resolveReadPath(ctx.rootDir, ctx.session.extraDirs, args.path);
+      const { absPath: src, matchedRoot } = resolveReadablePathWithRoot(
+        ctx,
+        args.path,
+      );
+
+      const blocked = readBlockedReason(src, matchedRoot);
+      if (blocked) {
+        return { ok: false, output: `ERROR: ${blocked}` };
+      }
 
       const stat = await fs.stat(src);
       if (stat.size > MAX_FILE_BYTES) {
@@ -71,18 +84,43 @@ export function createReadFileTool(): HarnessTool<ReadFileInput> {
         };
       }
 
-      ctx.session.markRead(normalizeFsPath(src));
-
       const maxLines = args.limit ?? DEFAULT_MAX_LINES;
-      const endIndex = Math.min(total, startIndex + maxLines);
-      const slice = lines.slice(startIndex, endIndex);
-      const numbered = slice
-        .map((line, i) => `${startIndex + i + 1} | ${line}`)
-        .join("\n");
+      const hardEnd = Math.min(total, startIndex + maxLines);
+      const key = normalizeFsPath(src);
 
-      let output = numbered;
-      if (endIndex < total) {
-        output += `\n…(truncated: showing lines ${startIndex + 1}-${endIndex} of ${total}; use offset/limit for more)`;
+      // Build the numbered output under the strict character cap. `endIndex`
+      // tracks the last line that actually fits, so the read-before-edit guard
+      // only unlocks the lines the model really saw.
+      let endIndex = startIndex;
+      let used = 0;
+      let outputLines: string[] = [];
+      for (let i = startIndex; i < hardEnd; i++) {
+        let numbered = `${i + 1} | ${lines[i]!}`;
+        if (numbered.length > READ_FILE_MAX_OUTPUT_CHARS) {
+          // A single line longer than the whole budget: show it sliced rather
+          // than dropping the entire read.
+          numbered = numbered.slice(0, READ_FILE_MAX_OUTPUT_CHARS);
+        }
+        const cost = numbered.length + (outputLines.length > 0 ? 1 : 0);
+        if (used + cost > READ_FILE_MAX_OUTPUT_CHARS && outputLines.length > 0) {
+          break;
+        }
+        outputLines.push(numbered);
+        used += cost;
+        endIndex = i + 1;
+      }
+      const charCapped = endIndex < hardEnd;
+
+      if (startIndex === 0 && endIndex >= total) {
+        ctx.session.markRead(key);
+      } else {
+        // Partial reads only unlock edits inside the lines actually shown.
+        ctx.session.markPartialRead(key, startIndex + 1, endIndex);
+      }
+
+      let output = outputLines.join("\n");
+      if (charCapped || endIndex < total) {
+        output += `\n…(truncated: showing lines ${startIndex + 1}-${endIndex} of ${total}${charCapped ? " (output character cap reached)" : ""}; use offset/limit for more)`;
       }
       return { ok: true, output };
     },

@@ -27,15 +27,16 @@ export interface ToolContext {
   session: Session;
   abortSignal: AbortSignal;
   spawnSubagent?: SpawnSubagentFn;
+  spawnWorker?: SpawnWorkerFn;
   /** Injected by the agent loop when a persistent memory store is configured. */
   memoryStore?: ProjectMemoryStore;
   /** Additional exact environment variable names allowed in bash child processes. */
   bashEnvAllowlist?: string[];
-  /** Approval gate mode for bash commands (defaults to "never" when omitted in direct tests). */
+  /** Approval gate mode for bash commands (defaults to "dangerous" — fail-closed — when omitted). */
   bashApprovalMode?: BashApprovalMode;
   /** Interactive approval callback used when `bashApprovalMode` requires confirmation. */
   requestBashApproval?: RequestBashApprovalFn;
-  /** Extra directories allowed for read/write classification alongside `rootDir`. */
+  /** Extra read-only (`/add-dir`) directories; writes into them are always refused. */
   extraDirs?: readonly string[];
   /** Path to doppo home directory (writes here always require approval). */
   doppoHome?: string;
@@ -61,6 +62,13 @@ export type SpawnSubagentFn = (req: {
   targetPaths?: string[];
 }) => Promise<ToolExecutionResult>;
 
+export type SpawnWorkerFn = (req: {
+  task: string;
+  focus?: string;
+  applyChanges?: boolean;
+  maxSteps?: number;
+}) => Promise<ToolExecutionResult>;
+
 export interface HarnessTool<TInput = unknown> {
   name: string;
   description: string;
@@ -74,8 +82,19 @@ export interface HarnessTool<TInput = unknown> {
 export class ToolRegistry {
   private readonly tools = new Map<string, HarnessTool<unknown>>();
 
+  /**
+   * Registers a tool. Duplicate names are rejected: silently overwriting would
+   * let an MCP tool shadow a builtin (or vice versa) without any trace.
+   */
   register<TInput>(t: HarnessTool<TInput>): void {
+    if (this.tools.has(t.name)) {
+      throw new Error(`duplicate tool name: ${t.name}`);
+    }
     this.tools.set(t.name, t as HarnessTool<unknown>);
+  }
+
+  has(name: string): boolean {
+    return this.tools.has(name);
   }
 
   list(): HarnessTool<unknown>[] {

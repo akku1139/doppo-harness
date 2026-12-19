@@ -52,12 +52,13 @@ export function buildMcpChildEnv(
 ): NodeJS.ProcessEnv {
   // Apply the same allowlist + secret-denylist policy as bash, then overlay
   // explicit per-server `config.env` entries so users opt in to MCP secrets.
-  return buildSafeChildEnv(sourceEnv, { overlay: extraEnv });
+  return buildSafeChildEnv(sourceEnv, extraEnv ? { overlay: extraEnv } : {});
 }
 
 // Reject double-quotes too when falling back to cmd.exe (`shell: true`),
-// because cmd.exe does not treat `\"` as an escape sequence.
-const WINDOWS_SHELL_METACHARS = /[&|<>^%\r\n`"]/;
+// because cmd.exe does not treat `\"` as an escape sequence. `!`, `(`, and `)`
+// round out the cmd.exe metacharacter set.
+const WINDOWS_SHELL_METACHARS = /[&|<>^%\r\n`"!()]/;
 const MAX_TOOL_NAME_LEN = 64;
 
 function needsWindowsShell(
@@ -171,6 +172,10 @@ export function buildMcpToolName(serverName: string, toolName: string): string {
 
 const MAX_SCHEMA_DEPTH = 16;
 const MAX_TOOLS_LIST_PAGES = 20;
+/** Hard cap on total discovered tools across all `tools/list` pages. */
+const MAX_DISCOVERED_TOOLS = 500;
+/** Cap on a single incoming JSON-RPC stdout line before `JSON.parse`. */
+const MAX_INCOMING_LINE_CHARS = 4 * 1024 * 1024;
 
 /**
  * Converts a subset of JSON Schema (as returned by MCP `tools/list`) into a
@@ -214,11 +219,14 @@ export function jsonSchemaToZod(schema: unknown, depth = 0): z.ZodTypeAny {
               typeof v === "string" || typeof v === "number" || typeof v === "boolean",
           )
           .map((v) => z.literal(v));
+        // Build the union from a guarded two-element destructure so neither an
+        // explicit `any` nor an unchecked index access is needed.
+        const [first, second] = literals;
         out =
-          literals.length >= 2
-            ? z.union(literals as [z.ZodLiteral<any>, z.ZodLiteral<any>, ...z.ZodLiteral<any>[]])
+          literals.length >= 2 && first && second
+            ? z.union([first, second, ...literals.slice(2)])
             : literals.length === 1
-              ? literals[0]
+              ? literals[0]!
               : z.unknown();
       }
       if (hasNull) nullable = true;
@@ -467,6 +475,14 @@ export class McpStdioClient {
 
     this.rl = readline.createInterface({ input: child.stdout });
     this.rl.on("line", (line) => {
+      // Cap incoming frame size so a misbehaving server cannot balloon memory
+      // before JSON.parse ever runs.
+      if (line.length > MAX_INCOMING_LINE_CHARS) {
+        console.warn(
+          `[doppo] MCP ${this.config.name}: dropped oversized JSON-RPC line (${line.length} chars)`,
+        );
+        return;
+      }
       const trimmed = line.trim();
       if (!trimmed.startsWith("{")) return;
       let msg: Record<string, unknown>;
@@ -501,16 +517,31 @@ export class McpStdioClient {
       if (!pending) return;
       clearTimeout(pending.timer);
       this.pending.delete(msg.id);
-      if (msg.error && typeof msg.error === "object") {
-        const errObj = msg.error as Record<string, unknown>;
-        const message =
-          typeof errObj.message === "string"
-            ? errObj.message
-            : JSON.stringify(errObj);
+      // Strict JSON-RPC 2.0 validation: any non-null `error` (object, string,
+      // or primitive) always fails the call, and a response with neither
+      // `result` nor `error` is a protocol violation — never resolved as
+      // `undefined` (which used to format as an ok "(empty)" result).
+      if ("error" in msg && msg.error !== undefined && msg.error !== null) {
+        let message: string;
+        if (typeof msg.error === "object") {
+          const errObj = msg.error as Record<string, unknown>;
+          message =
+            typeof errObj.message === "string"
+              ? errObj.message
+              : JSON.stringify(errObj);
+        } else {
+          message = String(msg.error);
+        }
         pending.reject(new Error(`MCP error: ${message}`));
-      } else {
-        pending.resolve(msg.result);
+        return;
       }
+      if (!("result" in msg)) {
+        pending.reject(
+          new Error("Invalid JSON-RPC response: missing result and error"),
+        );
+        return;
+      }
+      pending.resolve(msg.result);
     });
 
     // Wait for stdout/readline to finish draining before failing in-flight
@@ -529,10 +560,10 @@ export class McpStdioClient {
       const detail = this.stderrTail.trim() ? ` (${this.stderrTail.trim()})` : "";
       const reason = `MCP server ${this.config.name} exited (code=${code ?? "null"}, signal=${signal ?? "null"})${detail}`;
       this.exitReason = reason;
-      if (!this.rl) {
-        failAll(reason);
-        this.notifyUnexpectedExitOnce(reason);
-      }
+      // Always fail in-flight requests immediately: gating on `this.rl` made
+      // pending calls hang forever when a descendant process kept stdout open.
+      failAll(reason);
+      this.notifyUnexpectedExitOnce(reason);
     });
 
     try {
@@ -541,7 +572,7 @@ export class McpStdioClient {
         {
           protocolVersion: "2024-11-05",
           capabilities: {},
-          clientInfo: { name: "doppo-harness", version: "0.6.2" },
+          clientInfo: { name: "doppo-harness", version: "0.6.3" },
         },
         timeoutMs,
       );
@@ -559,6 +590,17 @@ export class McpStdioClient {
         if (Array.isArray(listResult?.tools)) {
           allRawTools.push(...listResult.tools);
         }
+        // Cap total discovered tools so a paging loop (or a lying server)
+        // cannot exhaust memory with unbounded tool pages.
+        if (allRawTools.length >= MAX_DISCOVERED_TOOLS) {
+          if (allRawTools.length > MAX_DISCOVERED_TOOLS) {
+            allRawTools.length = MAX_DISCOVERED_TOOLS;
+          }
+          console.warn(
+            `[doppo] MCP ${this.config.name}: tool list capped at ${MAX_DISCOVERED_TOOLS} tools`,
+          );
+          break;
+        }
         const nextCursor =
           typeof listResult?.nextCursor === "string" && listResult.nextCursor.length > 0
             ? listResult.nextCursor
@@ -573,11 +615,10 @@ export class McpStdioClient {
         .filter((t) => typeof t.name === "string" && t.name.trim().length > 0)
         .map((t) => ({
           name: String(t.name),
-          description: typeof t.description === "string" ? t.description : undefined,
-          inputSchema:
-            t.inputSchema && typeof t.inputSchema === "object"
-              ? (t.inputSchema as Record<string, unknown>)
-              : undefined,
+          ...(typeof t.description === "string" ? { description: t.description } : {}),
+          ...(t.inputSchema && typeof t.inputSchema === "object"
+            ? { inputSchema: t.inputSchema as Record<string, unknown> }
+            : {}),
         }));
       return this.cachedTools;
     } catch (err) {
@@ -654,13 +695,19 @@ export class McpStdioClient {
       };
 
       const timer = setTimeout(() => {
-        failPending(new Error(`MCP request ${method} timed out after ${timeoutMs}ms`));
+        const reason = `MCP request ${method} timed out after ${timeoutMs}ms`;
+        // Best-effort cancel notification so a well-behaved server stops
+        // working on the request; local rejection follows regardless.
+        this.notify("notifications/cancelled", { requestId: id, reason });
+        failPending(new Error(reason));
       }, timeoutMs);
       timer.unref?.();
 
       if (abortSignal) {
         onAbort = () => {
-          failPending(new Error(`MCP request ${method} aborted`));
+          const reason = `MCP request ${method} aborted`;
+          this.notify("notifications/cancelled", { requestId: id, reason });
+          failPending(new Error(reason));
         };
         abortSignal.addEventListener("abort", onAbort, { once: true });
       }
@@ -754,7 +801,9 @@ export class McpManager {
     onError?: (serverName: string, message: string) => void;
   }) {
     this.connectTimeoutMs = options?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
-    this.onError = options?.onError;
+    if (options?.onError) {
+      this.onError = options.onError;
+    }
   }
 
   syncConfigs(configs: McpServerConfig[], options?: { forceRestartErrored?: boolean }): void {
@@ -824,7 +873,7 @@ export class McpManager {
             return;
           }
           entry.state = "ready";
-          entry.error = undefined;
+          delete entry.error;
           entry.descriptors = descriptors
             .slice()
             .sort((a, b) => a.name.localeCompare(b.name));

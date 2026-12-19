@@ -164,7 +164,7 @@ const PROFILES: Record<ModelFamily, ModelProfile> = {
       "[model_adaptation] 1ステップ1目的を守り、編集は edit_file を優先。出力は簡潔に保つ。",
     parseErrorHint:
       "簡潔で有効な JSON を出力し、文字列内のダブルクォートをエスケープしてください。",
-    excludedTools: ["apply_patch", "spawn_subagent"],
+    excludedTools: ["apply_patch", "spawn_subagent", "spawn_worker"],
   },
   generic: {
     family: "generic",
@@ -337,15 +337,27 @@ export function isReasoningCapableModel(settings: ReasoningSettings): boolean {
   return REASONING_MODEL_MARKERS.some((marker) => model.includes(marker));
 }
 
+/** Safe fallback when `settings.max_tokens` is missing, NaN, or non-positive. */
+const FALLBACK_MAX_TOKENS = 4096;
+
 /**
  * Raises `max_tokens` to the profile's reasoning floor for reasoning models,
  * capped at 200k. Non-reasoning models keep the user's value untouched.
+ * A non-finite or non-positive `max_tokens` (NaN, Infinity, 0, negative)
+ * falls back to a safe positive default so it can never propagate into the
+ * request or poison the min/max clamps.
  */
 export function resolveEffectiveMaxTokens(settings: MaxTokensSettings): number {
-  if (!isReasoningCapableModel(settings)) return settings.max_tokens;
+  const configured =
+    typeof settings.max_tokens === "number" &&
+    Number.isFinite(settings.max_tokens) &&
+    settings.max_tokens > 0
+      ? settings.max_tokens
+      : FALLBACK_MAX_TOKENS;
+  if (!isReasoningCapableModel(settings)) return configured;
   const profile = getModelProfile(settings);
   return Math.min(
     MAX_EFFECTIVE_OUTPUT_TOKENS,
-    Math.max(settings.max_tokens, profile.minReasoningMaxTokens),
+    Math.max(configured, profile.minReasoningMaxTokens),
   );
 }

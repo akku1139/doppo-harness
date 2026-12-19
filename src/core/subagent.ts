@@ -41,10 +41,17 @@ export function resolveSubagentEffort(
  * skill index or the parent's task prompt: the child stays small, read-only, and
  * cache-friendly, and returns a report in a fixed shape the parent can trust.
  */
+export const SUBAGENT_FINAL_WRAP_UP_PROMPT = [
+  "最終ターンです（ツールは使用できません）。これまでに確認した事実のみに基づいて、次の3見出しで最終レポートを簡潔に出力してください:",
+  "## ①結論・要約",
+  "## ②根拠（ファイルパス:行番号）",
+  "## ③問題点・注意点",
+].join("\n");
+
 export const SUBAGENT_SYSTEM_PROMPT = [
   "あなたは親エージェントから委譲された読み取り専用の調査サブエージェントです。ファイルの変更・作成・削除やコマンド実行は行いません。",
-  "利用可能なツールは read_file / find_files / grep_search / list_dir のみです。",
-  "1ターンで複数の read_file や grep_search を並列に呼び出し、4〜8ターン以内に調査を終えてください。",
+  "利用可能なツールは read_file / read_files / repo_overview / find_files / grep_search / list_dir / file_outline / go_to_definition / find_references です。",
+  "1ターンで複数の read_file や grep_search を並列に呼び出し、4〜8ターン以内に調査を終えてください（最終ターンはツールが無効化されます）。",
   "読み取った内容だけを根拠に結論を出し、推測は「推測」と明示してください。",
   "最終応答は必ず次の3見出しで簡潔に出力してください:",
   "## ①結論・要約",
@@ -76,12 +83,12 @@ function lastAssistantText(session: Session): string {
   if (last && last.role === "assistant" && last.calls.length === 0) {
     return last.content ? last.content.trim() : "";
   }
-  // On max_steps, fall back to the most recent assistant message if it carried
-  // partial text, but never mask an empty final completion turn with stale text.
+  // On non-completed exits, fall back to the most recent assistant message with
+  // non-empty text (never stop at an empty tool-calling assistant turn).
   for (let i = session.messages.length - 1; i >= 0; i--) {
     const m = session.messages[i]!;
-    if (m.role === "assistant") {
-      return m.content ? m.content.trim() : "";
+    if (m.role === "assistant" && m.content && m.content.trim()) {
+      return m.content.trim();
     }
   }
   return "";
@@ -179,6 +186,7 @@ export async function runSubagent(
         // Subagent internals stay out of the parent SSE stream.
       },
       abortSignal: runtime.abortSignal,
+      finalTurnWrapUpPrompt: SUBAGENT_FINAL_WRAP_UP_PROMPT,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -204,7 +212,9 @@ export async function runSubagent(
 
   const durationMs = Date.now() - startedAt;
   const status = mapStatus(result, runtime.abortSignal.aborted);
-  const report = lastAssistantText(session) ||
+  const rawReport = lastAssistantText(session);
+  const report =
+    rawReport ||
     (status === "aborted"
       ? "(中止されました。レポートはありません)"
       : "(サブエージェントは最終レポートを返しませんでした)");
@@ -224,7 +234,7 @@ export async function runSubagent(
   );
   const output = `${meta}\n${capText(report, budget)}`;
   return {
-    ok: status === "completed" || status === "max_steps",
+    ok: status === "completed" && rawReport.length > 0,
     output,
     usage: result.usage,
   };

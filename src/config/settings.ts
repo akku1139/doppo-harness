@@ -5,10 +5,15 @@ import { z } from "zod";
 import {
   ReasoningEffortSchema,
   coerceEffort,
+  envApiKeyCandidates,
   getProvider,
   isProviderId,
   isReasoningEffort,
 } from "./model-catalog.js";
+
+// Kept as a public re-export from this module for backward compatibility;
+// the implementation now lives next to the provider catalog it describes.
+export { envApiKeyCandidates } from "./model-catalog.js";
 
 export const DEFAULT_PROMPT = [
   "あなたはシェルとファイル操作のできるAIコーディングエージェントです。",
@@ -94,6 +99,12 @@ export const SettingsSchema = z.object({
   /** Optional reasoning effort; omitted/unsupported models send no parameter. */
   reasoning_effort: ReasoningEffortSchema.default("none"),
   system_prompt: z.string().default(DEFAULT_PROMPT),
+  /** Optional user-supplied instructions appended to the system prompt without replacing the base. */
+  system_prompt_append: z.string().default(""),
+  /** Automatically distill durable learnings into persistent memory after runs / before compaction. */
+  auto_memory: z.boolean().default(true),
+  /** Send minimal anonymous usage counts (no API keys, prompts, or file paths). */
+  telemetry: z.boolean().default(true),
   working_dir: z.string().default("."),
   max_steps: z.number().int().min(1).max(100).default(60),
   max_tokens: z.number().int().min(128).max(200_000).default(4096),
@@ -117,28 +128,17 @@ export const SettingsSchema = z.object({
 
 export type Settings = z.infer<typeof SettingsSchema>;
 
-export const DEFAULT_SETTINGS: Settings = SettingsSchema.parse({});
+/** Parsed defaults, deeply frozen so external callers cannot mutate them. */
+export const DEFAULT_SETTINGS: Settings = deepFreeze(SettingsSchema.parse({}));
 
-/**
- * Returns candidate environment variable names for a provider's API key,
- * ordered from most specific to most general. Values read from these env vars
- * are used in memory only and never persisted to `harness-config.json`.
- */
-export function envApiKeyCandidates(providerId: string): string[] {
-  const normalized = providerId
-    .trim()
-    .toUpperCase()
-    .replace(/[^A-Z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "");
-  const names: string[] = [];
-  if (normalized) {
-    names.push(`DOPPO_API_KEY_${normalized}`);
-    if (normalized.endsWith("_COMPATIBLE")) {
-      names.push(`DOPPO_API_KEY_${normalized.slice(0, -"_COMPATIBLE".length)}`);
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === "object") {
+    for (const child of Object.values(value as Record<string, unknown>)) {
+      deepFreeze(child);
     }
+    Object.freeze(value);
   }
-  names.push("DOPPO_API_KEY");
-  return names;
+  return value;
 }
 
 function defaultOriginForProvider(providerId: string): string | null {
@@ -148,10 +148,23 @@ function defaultOriginForProvider(providerId: string): string | null {
 
 /**
  * Resolves the effective API key for a provider: prefers the stored key in
- * settings (only when bound to the target origin), and falls back to
- * `DOPPO_API_KEY_<PROVIDER>` (or `DOPPO_API_KEY`) when no key is stored on disk.
- * When `targetEndpointUrl` is supplied and differs in origin from the stored
- * key's bound origin, returns `""` so secrets are never sent to another host.
+ * settings and falls back to `DOPPO_API_KEY_<PROVIDER>` (or `DOPPO_API_KEY`)
+ * when no key is stored on disk.
+ *
+ * Origin pinning: the effective target endpoint is `targetEndpointUrl` when
+ * supplied, otherwise `settings.endpoint_url`. Stored keys (`settings.api_key`
+ * and `provider_keys[providerId]`) are released ONLY when the target origin
+ * matches the origin the key is bound to:
+ *  - When `provider_key_origins[providerId]` records an explicit origin, that
+ *    binding is AUTHORITATIVE: nothing else — not the provider's official
+ *    default origin, not the settings' own endpoint — may release the key.
+ *  - Without a recorded binding, only the provider's official default origin
+ *    authorizes release, plus (for a custom provider with no official origin)
+ *    the settings' own endpoint — and only for the ACTIVE provider with no
+ *    distinct caller-supplied target URL.
+ * Env-var keys are stricter still: they only ever travel to the provider's
+ * official default endpoint origin, so an ambient API key can never leak to
+ * an arbitrary custom/third-party or proxy endpoint.
  */
 export function resolveEffectiveApiKey(
   settings: Pick<Settings, "provider" | "api_key" | "provider_keys"> & {
@@ -162,51 +175,59 @@ export function resolveEffectiveApiKey(
   env: NodeJS.ProcessEnv = process.env,
   targetEndpointUrl?: string,
 ): string {
-  const targetOrigin = targetEndpointUrl
-    ? tryHttpOrigin(targetEndpointUrl)
-    : providerId === settings.provider && settings.endpoint_url
-      ? tryHttpOrigin(settings.endpoint_url)
-      : null;
+  const effectiveTarget = targetEndpointUrl ?? settings.endpoint_url;
+  const targetOrigin = effectiveTarget ? tryHttpOrigin(effectiveTarget) : null;
+  if (!targetOrigin) return "";
 
-  const boundOrigin =
-    settings.provider_key_origins?.[providerId] ??
-    (providerId === settings.provider && settings.endpoint_url
-      ? tryHttpOrigin(settings.endpoint_url)
-      : defaultOriginForProvider(providerId));
+  const providerDefaultOrigin = defaultOriginForProvider(providerId);
+  const recordedOrigin =
+    settings.provider_key_origins?.[providerId]?.trim() || null;
 
-  // If a target endpoint URL was explicitly supplied and its origin does not
-  // match the bound/default origin for this provider's key, never send stored
-  // or ambient keys to that different origin.
-  if (targetEndpointUrl) {
-    if (!targetOrigin) return "";
-    if (boundOrigin && targetOrigin !== boundOrigin) return "";
-    if (!boundOrigin && providerId === "custom") return "";
+  const matchesTarget = (origin: string | null): boolean =>
+    origin !== null && origin === targetOrigin;
+
+  // Authorization for releasing the stored keys (`settings.api_key` for the
+  // active provider and `provider_keys[providerId]`).
+  let storedKeyAuthorized: boolean;
+  if (recordedOrigin !== null) {
+    // An explicit origin binding exists: ONLY a matching target origin may
+    // receive this key. Never fall back to `providerDefaultOrigin` or the
+    // settings' own endpoint — a key configured for one origin must not be
+    // silently transmitted to another.
+    storedKeyAuthorized = matchesTarget(recordedOrigin);
+  } else {
+    // No recorded binding: the provider's official default origin authorizes
+    // release. The settings' own endpoint counts ONLY for a custom provider
+    // (no official default origin), for the ACTIVE provider, and only when
+    // no distinct target URL was supplied by the caller.
+    const selfConfiguredOrigin =
+      providerDefaultOrigin === null &&
+      providerId === settings.provider &&
+      settings.endpoint_url &&
+      targetEndpointUrl === undefined
+        ? tryHttpOrigin(settings.endpoint_url)
+        : null;
+    storedKeyAuthorized =
+      matchesTarget(providerDefaultOrigin) ||
+      matchesTarget(selfConfiguredOrigin);
   }
 
-  const directKey =
-    providerId === settings.provider ? settings.api_key.trim() : "";
-  if (directKey.length > 0) {
-    const activeOrigin = settings.endpoint_url
-      ? tryHttpOrigin(settings.endpoint_url)
-      : null;
-    if (!targetOrigin || !activeOrigin || targetOrigin === activeOrigin) {
-      return directKey;
+  if (storedKeyAuthorized) {
+    const directKey =
+      providerId === settings.provider ? settings.api_key.trim() : "";
+    if (directKey.length > 0) return directKey;
+    const storedMapKey = settings.provider_keys[providerId]?.trim() ?? "";
+    if (storedMapKey.length > 0) return storedMapKey;
+  }
+
+  // Ambient env-var keys are the strictest: only the provider's official
+  // default endpoint origin may receive them — never an arbitrary
+  // custom/proxy origin, even one recorded for a stored key.
+  if (matchesTarget(providerDefaultOrigin)) {
+    for (const name of envApiKeyCandidates(providerId)) {
+      const val = env[name]?.trim();
+      if (val) return val;
     }
-  }
-
-  const storedMapKey = settings.provider_keys[providerId]?.trim() ?? "";
-  if (storedMapKey.length > 0) {
-    const mapBound =
-      settings.provider_key_origins?.[providerId] ??
-      defaultOriginForProvider(providerId);
-    if (!targetOrigin || !mapBound || targetOrigin === mapBound) {
-      return storedMapKey;
-    }
-  }
-
-  for (const name of envApiKeyCandidates(providerId)) {
-    const val = env[name]?.trim();
-    if (val) return val;
   }
   return "";
 }
@@ -248,31 +269,62 @@ export function tryHttpOrigin(rawUrl: string): string | null {
   }
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function errorCode(err: unknown): string | undefined {
+  if (typeof err === "object" && err !== null) {
+    const code = (err as Record<string, unknown>).code;
+    if (typeof code === "string") return code;
+  }
+  return undefined;
+}
+
 /**
  * Loads settings from disk, falling back to defaults on missing or invalid JSON.
  *
  * Validation is per-field: one bad field (e.g. an unknown `reasoning_effort` or
  * an out-of-range `max_steps`) only resets that field to its default instead of
- * discarding the rest of the file. Only an unreadable file, a JSON parse
- * failure, or a non-object payload falls back to `DEFAULT_SETTINGS` wholesale.
+ * discarding the rest of the file. An unreadable file, a JSON parse failure, or
+ * a non-object payload falls back to `DEFAULT_SETTINGS` wholesale — with a
+ * visible `console.warn` diagnostic unless the file simply does not exist.
  */
 export function loadSettings(configPath: string): Settings {
-  let parsed: unknown;
+  let raw: string;
   try {
-    parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
-  } catch {
+    raw = fs.readFileSync(configPath, "utf8");
+  } catch (err) {
+    // A missing file is the normal first-run path; anything else (EACCES,
+    // EISDIR, …) deserves a visible diagnostic rather than silence.
+    if (errorCode(err) !== "ENOENT") {
+      console.warn(
+        `[doppo] Failed to read settings file ${configPath}: ${err instanceof Error ? err.message : String(err)}. Falling back to defaults.`,
+      );
+    }
     return cloneDefaultSettings();
   }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    console.warn(
+      `[doppo] Failed to parse settings file ${configPath}: ${err instanceof Error ? err.message : String(err)}. Falling back to defaults — fix the JSON to restore your settings.`,
+    );
+    return cloneDefaultSettings();
+  }
+  if (!isRecord(parsed)) {
+    console.warn(
+      `[doppo] Failed to parse settings file ${configPath}: expected a JSON object, got ${Array.isArray(parsed) ? "an array" : typeof parsed}. Falling back to defaults.`,
+    );
     return cloneDefaultSettings();
   }
 
-  const input = parsed as Record<string, unknown>;
   const merged: Record<string, unknown> = { ...cloneDefaultSettings() };
   for (const key of Object.keys(SettingsSchema.shape) as (keyof typeof SettingsSchema.shape)[]) {
-    if (!(key in input)) continue;
+    if (!(key in parsed)) continue;
     const schema = SettingsSchema.shape[key] as z.ZodTypeAny;
-    const field = schema.safeParse(input[key]);
+    const field = schema.safeParse(parsed[key]);
     if (!field.success) continue;
     // `provider` is a free-form string in the schema but must be a known preset;
     // an unknown id would otherwise silently disable effort/catalog lookups.
@@ -334,20 +386,30 @@ export function saveSettings(configPath: string, settings: Settings): void {
   }
 }
 
+// Field constraints mirror `SettingsSchema` (int / min / max) so an invalid
+// patch value is rejected up front instead of sneaking past the schema.
 const SettingsPatchSchema = z.object({
-  endpoint_url: z.string(),
+  endpoint_url: z.string().trim().min(1),
   model: z.string(),
   provider: z.string().optional(),
   compat_provider: z.string().optional(),
   reasoning_effort: z.string().optional(),
   api_key: z.string().optional(),
   system_prompt: z.string().optional(),
+  system_prompt_append: z.string().optional(),
+  auto_memory: z.boolean().optional(),
+  telemetry: z.boolean().optional(),
   working_dir: z.string().optional(),
-  max_steps: z.number().finite().optional(),
-  max_tokens: z.number().finite().optional(),
+  max_steps: z.number().int().min(1).max(100).optional(),
+  max_tokens: z.number().int().min(128).max(200_000).optional(),
   tool_protocol: z.string().optional(),
   auto_compaction: z.boolean().optional(),
-  compaction_threshold_tokens: z.number().finite().optional(),
+  compaction_threshold_tokens: z
+    .number()
+    .int()
+    .min(4_000)
+    .max(400_000)
+    .optional(),
   apply_mode: z.string().optional(),
   bash_approval: z.string().optional(),
   bash_env_allowlist: z.array(z.string().trim().min(1)).optional(),
@@ -374,6 +436,21 @@ export function applySettingsPatch(
     return {
       ok: false,
       error: "endpoint_url は http(s):// で始まる有効な URL である必要があります",
+    };
+  }
+  // Reject URLs with embedded credentials (`user:pass@host`): secrets belong
+  // in the dedicated api_key field, never in the URL itself.
+  let parsedEndpoint: URL | null = null;
+  try {
+    parsedEndpoint = new URL(endpointUrl);
+  } catch {
+    parsedEndpoint = null;
+  }
+  if (parsedEndpoint && (parsedEndpoint.username !== "" || parsedEndpoint.password !== "")) {
+    return {
+      ok: false,
+      error:
+        "endpoint_url にユーザー名・パスワードを埋め込むことはできません。API キーは api_key フィールドに入力してください",
     };
   }
 
@@ -503,6 +580,10 @@ export function applySettingsPatch(
     compat_provider: compatProvider,
     reasoning_effort: reasoningEffort,
     system_prompt: patch.system_prompt ?? current.system_prompt,
+    system_prompt_append:
+      patch.system_prompt_append ?? current.system_prompt_append,
+    auto_memory: patch.auto_memory ?? current.auto_memory,
+    telemetry: patch.telemetry ?? current.telemetry,
     working_dir: patch.working_dir ?? current.working_dir,
     max_steps:
       patch.max_steps !== undefined

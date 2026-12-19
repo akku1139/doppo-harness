@@ -16,18 +16,39 @@ import { resolveSafePath } from "./path-utils.js";
  * Throws the workspace-root error when no root accepts the path, so the tool
  * registry surfaces a clear `ERROR:` to the model.
  */
-export function resolveReadPath(
+
+/** Minimal context shape needed for read-path resolution (satisfied by `ToolContext`). */
+export interface ReadablePathContext {
+  rootDir: string;
+  session: { extraDirs?: readonly string[] };
+}
+
+export interface ReadPathResolution {
+  /** Bounded absolute path of the resolved target. */
+  absPath: string;
+  /**
+   * The root (workspace root or registered extra read-only dir) the path
+   * resolved inside. Pass this — not the workspace root — into
+   * `readBlockedReason` so sensitive files inside `/add-dir` directories
+   * (`.env*`, `.git`, ...) are blocked exactly like inside the workspace.
+   */
+  matchedRoot: string;
+}
+
+function resolveReadPathWithRoot(
   rootDir: string,
   extraDirs: readonly string[],
   targetPath: string,
-): string {
+): ReadPathResolution {
   const trimmed = targetPath.trim();
   let rootError: unknown;
   let rootResolved: string | null = null;
 
   try {
     rootResolved = resolveSafePath(rootDir, trimmed);
-    if (fs.existsSync(rootResolved)) return rootResolved;
+    if (fs.existsSync(rootResolved)) {
+      return { absPath: rootResolved, matchedRoot: rootDir };
+    }
   } catch (err) {
     rootError = err;
   }
@@ -35,21 +56,51 @@ export function resolveReadPath(
   for (const dir of extraDirs) {
     try {
       const candidate = resolveSafePath(dir, trimmed);
-      if (fs.existsSync(candidate)) return candidate;
+      if (fs.existsSync(candidate)) {
+        return { absPath: candidate, matchedRoot: dir };
+      }
     } catch {
       // try the next registered directory
     }
   }
 
   // Nothing matched anywhere: keep the bounded workspace-root resolution so
-  // the natural ENOENT (or the traversal error) reaches the caller.
-  if (rootResolved) return rootResolved;
+  // the natural ENOENT (or the traversal error) reaches the caller. Only the
+  // COUNT of registered dirs is reported — never their paths, which could
+  // leak private directory names into the model context.
+  if (rootResolved) return { absPath: rootResolved, matchedRoot: rootDir };
   if (rootError instanceof Error) {
-    throw new Error(
-      `${rootError.message} (registered read-only dirs: ${extraDirs.length > 0 ? extraDirs.join(", ") : "none"})`,
-    );
+    const dirNote =
+      extraDirs.length > 0
+        ? ` (${extraDirs.length} registered read-only dir${extraDirs.length === 1 ? "" : "s"})`
+        : "";
+    throw new Error(`${rootError.message}${dirNote}`);
   }
   throw rootError;
+}
+
+/**
+ * Resolves a read target against the workspace root and the session's
+ * registered `/add-dir` roots, returning both the bounded absolute path and
+ * the root that matched (for sensitive-path checks).
+ */
+export function resolveReadablePathWithRoot(
+  ctx: ReadablePathContext,
+  rawPath: string,
+): ReadPathResolution {
+  return resolveReadPathWithRoot(
+    ctx.rootDir,
+    ctx.session.extraDirs ?? [],
+    rawPath,
+  );
+}
+
+export function resolveReadPath(
+  rootDir: string,
+  extraDirs: readonly string[],
+  targetPath: string,
+): string {
+  return resolveReadPathWithRoot(rootDir, extraDirs, targetPath).absPath;
 }
 
 /** Normalized absolute form used for deduplication and display. */

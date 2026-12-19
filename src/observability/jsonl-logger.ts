@@ -42,6 +42,17 @@ export type LogEntry = { subagentId?: string } & (
       consecutiveErrors: number;
     }
   | {
+      type: "auditor_result";
+      timestamp: string;
+      turn: number;
+      passed: boolean;
+      verdict: "pass" | "fail" | "error";
+      auditorTurns: number;
+      retry: number;
+      maxRetries: number;
+      summary: string;
+    }
+  | {
       type: "compaction";
       timestamp: string;
       turn: number;
@@ -102,21 +113,32 @@ export interface LogWriter {
 
 /**
  * Removes secrets from an endpoint URL before it is persisted: userinfo
- * (`user:pass@`) and the entire query string (e.g. `?api_key=...`) plus the
- * fragment are dropped. Non-URL strings fall back to a conservative strip.
+ * (`user:pass@`), the entire query string (e.g. `?api_key=...`) plus the
+ * fragment are dropped. Non-http(s) or unparseable strings fall back to a
+ * conservative strip that also removes bare `userinfo@host` patterns without
+ * a `//` separator.
  */
 export function sanitizeEndpointUrl(raw: string): string {
   if (!raw) return raw;
   try {
     const url = new URL(raw);
-    url.username = "";
-    url.password = "";
-    url.search = "";
-    url.hash = "";
-    return url.toString();
+    if (url.protocol === "http:" || url.protocol === "https:") {
+      url.username = "";
+      url.password = "";
+      url.search = "";
+      url.hash = "";
+      return url.toString();
+    }
   } catch {
-    return raw.replace(/\/\/[^/]*@/, "//").replace(/[?#].*$/, "");
+    // fall through to the conservative strip below
   }
+  return raw
+    .replace(/\/\/[^/@]*@/g, "//")
+    .replace(
+      /[A-Za-z0-9+._~-]+(?::[A-Za-z0-9+._~!$&'()*+,;=%/-]+)?@(?=[A-Za-z0-9.-]+(?:[:/]|$))/g,
+      "",
+    )
+    .replace(/[?#].*$/, "");
 }
 
 /**
@@ -171,13 +193,33 @@ export class JsonlLogger implements LogWriter {
       entry.type === "session_start"
         ? { ...entry, endpointUrl: sanitizeEndpointUrl(entry.endpointUrl) }
         : entry;
-    const line = `${JSON.stringify(safeEntry)}\n`;
     const next = this.writeChain.then(async () => {
+      // Serialize inside the async chain so a serialization failure rejects
+      // the returned Promise instead of throwing synchronously.
+      const line = `${JSON.stringify(safeEntry)}\n`;
       if (!this.dirReady) {
         await fs.mkdir(this.logsDir, { recursive: true });
         this.dirReady = true;
       }
-      await fs.appendFile(this.filePath, line, "utf8");
+      try {
+        // Session logs contain prompts and tool output: owner-only on POSIX.
+        await fs.appendFile(this.filePath, line, {
+          encoding: "utf8",
+          mode: 0o600,
+        });
+      } catch (err) {
+        // The logs directory may have been deleted after we cached its
+        // existence; reset so the next write recreates it.
+        if (
+          typeof err === "object" &&
+          err !== null &&
+          typeof (err as Record<string, unknown>).code === "string" &&
+          (err as Record<string, unknown>).code === "ENOENT"
+        ) {
+          this.dirReady = false;
+        }
+        throw err;
+      }
     });
     // Keep the chain alive after a failure: a single rejected write must not
     // poison every subsequent write. The caller still sees the real rejection.

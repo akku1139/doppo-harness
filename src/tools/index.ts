@@ -10,15 +10,25 @@ import { createListDirTool } from "./list-dir.js";
 import { createFindFilesTool } from "./find-files.js";
 import { createGrepSearchTool } from "./grep-search.js";
 import { createFileOutlineTool } from "./file-outline.js";
+import {
+  createFindReferencesTool,
+  createGoToDefinitionTool,
+} from "./ts-symbols.js";
 import { createScratchpadTool } from "./scratchpad.js";
-import { createReadMemoryTool, createWriteMemoryTool } from "./memory.js";
+import {
+  createReadMemoryTool,
+  createSearchMemoryTool,
+  createWriteMemoryTool,
+} from "./memory.js";
 import { createUpdateGoalStateTool } from "./goal-state.js";
 import { createReadSkillTool } from "./read-skill.js";
 import { createSpawnSubagentTool } from "./spawn-subagent.js";
+import { createSpawnWorkerTool } from "./spawn-worker.js";
 import { createReadUrlTool } from "./read-url.js";
 import { createReadImageTool } from "./read-image.js";
+// Re-exported below via `export { ... } from`; importing the class here too
+// would trip `noUnusedLocals` because only the tools are used in this module.
 import {
-  BackgroundProcessManager,
   createReadProcessOutputTool,
   createStartBackgroundProcessTool,
   createStopBackgroundProcessTool,
@@ -27,6 +37,11 @@ import type { SkillEntry } from "../core/skill-index.js";
 
 export { ToolRegistry } from "./registry.js";
 export { createFileOutlineTool } from "./file-outline.js";
+export {
+  createFindReferencesTool,
+  createGoToDefinitionTool,
+} from "./ts-symbols.js";
+export { createSpawnWorkerTool } from "./spawn-worker.js";
 export { createReadImageTool } from "./read-image.js";
 export {
   BackgroundProcessManager,
@@ -77,11 +92,15 @@ export function createDefaultRegistry(
   registry.register(createFindFilesTool());
   registry.register(createGrepSearchTool());
   registry.register(createFileOutlineTool());
+  registry.register(createGoToDefinitionTool());
+  registry.register(createFindReferencesTool());
   registry.register(createScratchpadTool());
   registry.register(createReadMemoryTool());
+  registry.register(createSearchMemoryTool());
   registry.register(createWriteMemoryTool());
   registry.register(createUpdateGoalStateTool());
   registry.register(createSpawnSubagentTool());
+  registry.register(createSpawnWorkerTool());
   if (options.skills && options.skills.length > 0) {
     registry.register(createReadSkillTool(options.skills));
   }
@@ -99,9 +118,13 @@ export function createReadOnlyRegistry(): ToolRegistry {
   registry.register(createFindFilesTool());
   registry.register(createGrepSearchTool());
   registry.register(createFileOutlineTool());
+  registry.register(createGoToDefinitionTool());
+  registry.register(createFindReferencesTool());
   registry.register(createListDirTool());
   registry.register(createReadImageTool());
   registry.register(createReadUrlTool());
+  registry.register(createReadMemoryTool());
+  registry.register(createSearchMemoryTool());
   return registry;
 }
 
@@ -119,6 +142,8 @@ export function createAuditorRegistry(): ToolRegistry {
   registry.register(createFindFilesTool());
   registry.register(createGrepSearchTool());
   registry.register(createFileOutlineTool());
+  registry.register(createGoToDefinitionTool());
+  registry.register(createFindReferencesTool());
   registry.register(createListDirTool());
   return registry;
 }
@@ -136,6 +161,8 @@ export function createSideQaRegistry(): ToolRegistry {
   registry.register(createFindFilesTool());
   registry.register(createGrepSearchTool());
   registry.register(createFileOutlineTool());
+  registry.register(createGoToDefinitionTool());
+  registry.register(createFindReferencesTool());
   registry.register(createListDirTool());
   registry.register(createRepoOverviewTool());
   registry.register(createReadMemoryTool());

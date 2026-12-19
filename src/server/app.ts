@@ -24,17 +24,32 @@ import {
 } from "../config/model-catalog.js";
 import { runAgentLoop } from "../core/agent-loop.js";
 import { runAuditor, type AuditRequest } from "../core/auditor.js";
-import { McpManager } from "../core/mcp-client.js";
+import { McpManager, type McpServerConfig } from "../core/mcp-client.js";
 import {
   resolveSubagentEffort,
   runSubagent,
   type SpawnSubagentRequest,
 } from "../core/subagent.js";
+import {
+  runWorkerSubagent,
+  type WorkerSubagentRequest,
+} from "../core/worker-subagent.js";
 import { ContextManager } from "../core/context-manager.js";
 import { createAiSdkLlmClient, type LlmClient } from "../core/llm-client.js";
-import { ProjectMemoryStore, MEMORY_MAX_CHARS } from "../core/memory-store.js";
+import {
+  ProjectMemoryStore,
+  MEMORY_MAX_CHARS,
+  type MemoryScope,
+} from "../core/memory-store.js";
+import { discoverProjectRules } from "../core/project-rules.js";
+import { distillMemoriesWithLlm } from "../core/memory-distiller.js";
+import { detectModelFamily } from "../core/model-adapter.js";
+import { createTelemetryClient } from "../observability/telemetry.js";
 import { sanitizeGoalPatch } from "../core/goal-store.js";
+import { CheckpointStore } from "../core/checkpoint-store.js";
+import { calculateUsageCost } from "../core/cost-tracker.js";
 import { Session } from "../core/session.js";
+import type { ImageAttachment } from "../core/types.js";
 import {
   DEFAULT_THREAD_TITLE,
   generateThreadTitle,
@@ -60,8 +75,10 @@ import {
   type ToolRegistry,
 } from "../tools/index.js";
 import { discoverSkills, renderSkillIndex, truncateSkillBody, type SkillEntry } from "../core/skill-index.js";
+import { normalizeFsPath } from "../tools/safety/path-utils.js";
 import { fetchProviderModels } from "./provider-models.js";
 import { formatSseFrame } from "./sse.js";
+import { answerStatusQuestion } from "./status-questions.js";
 import {
   ensureThemeScaffold,
   readCustomThemeCss,
@@ -72,6 +89,13 @@ import {
 /** Hard caps for user-supplied theme files served to the browser. */
 const THEME_CSS_MAX_BYTES = 512 * 1024;
 const THEME_ASSET_MAX_BYTES = 10 * 1024 * 1024;
+
+/** Boundary caps for user-supplied request payloads. */
+const MEMORY_CONTENT_MAX_BYTES = 512 * 1024;
+const MEMORY_TOPIC_MAX_CHARS = 120;
+const RUN_TEXT_MAX_CHARS = 500_000;
+const STEER_QUEUE_MAX_MESSAGES = 16;
+const BTW_QUESTION_MAX_CHARS = 32_000;
 
 /** Default OpenAI-compatible endpoint for local/custom runtimes (Ollama). */
 const DEFAULT_LOCAL_ENDPOINT = "http://127.0.0.1:11434/v1";
@@ -108,6 +132,11 @@ export interface CreateHarnessAppOptions {
   uiDir: string;
   threadsStorePath?: string;
   defaultWorkspaceRoot?: string;
+  /**
+   * Folder selected as the workspace when the server starts (the launch
+   * directory by default). Ignored on error, leaving the default workspace root.
+   */
+  initialWorkspacePath?: string;
   /** Per-user data dir (threads, theme). Defaults to `<rootDir>/data`. */
   dataDir?: string;
   createLlmClient?: (settings: Settings) => LlmClient;
@@ -131,6 +160,8 @@ export interface CreateHarnessAppOptions {
    * for real LLM clients and false when a test injects `createLlmClient`.
    */
   enableAutoTitle?: boolean;
+  /** Overrides automatic memory availability when using an injected LLM client. */
+  enableAutoMemory?: boolean;
   /**
    * Run an independent read-only+bash Verification Auditor before completing
    * when `session.goal.verificationContract` is set. Defaults to true for real
@@ -238,8 +269,25 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
 
   const activeRunWaiters = new Map<string, Promise<void>>();
   const activeRuns = new Map<string, AbortController>();
+  const memoryDistillations = new Map<string, AbortController>();
+  /** In-flight post-run memory distillations, awaited (bounded) on shutdown. */
+  const memoryDistillationWaiters = new Map<string, Promise<void>>();
+  type SteerMessage = { text: string; images?: ImageAttachment[] };
+  const steerQueues = new Map<string, SteerMessage[]>();
+  const threadCheckpoints = new Map<string, CheckpointStore>();
+  const getCheckpointStore = (threadId: string): CheckpointStore => {
+    let store = threadCheckpoints.get(threadId);
+    if (!store) {
+      store = new CheckpointStore();
+      threadCheckpoints.set(threadId, store);
+    }
+    return store;
+  };
 
   const shutdown = async (): Promise<void> => {
+    for (const controller of memoryDistillations.values()) {
+      controller.abort();
+    }
     for (const [id] of Array.from(pendingBashApprovals.entries())) {
       settlePendingApproval(id, {
         approved: false,
@@ -249,7 +297,12 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     for (const controller of Array.from(activeRuns.values())) {
       controller.abort();
     }
-    const waiters = Array.from(activeRunWaiters.values());
+    // Await both in-flight runs and post-run memory distillations so shutdown
+    // cannot cut off persistence work mid-write (still bounded by a timeout).
+    const waiters = [
+      ...Array.from(activeRunWaiters.values()),
+      ...Array.from(memoryDistillationWaiters.values()),
+    ];
     if (waiters.length > 0) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
@@ -282,8 +335,24 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     shutdown,
   };
 
+  /**
+   * Converts saved settings MCP server entries into the manager's config type.
+   * The conditional spread keeps `env` strictly present-or-absent (never
+   * `undefined`), so the result satisfies `exactOptionalPropertyTypes`.
+   */
+  const toMcpServerConfigs = (
+    servers: Settings["mcp_servers"],
+  ): McpServerConfig[] =>
+    servers.map((srv) => ({
+      name: srv.name,
+      command: srv.command,
+      args: [...srv.args],
+      enabled: srv.enabled,
+      ...(srv.env ? { env: { ...srv.env } } : {}),
+    }));
+
   if (mcpEnabled) {
-    mcp.syncConfigs(state.settings.mcp_servers);
+    mcp.syncConfigs(toMcpServerConfigs(state.settings.mcp_servers));
   }
 
   // The per-user config directory holds `harness-config.json` (the API key) and
@@ -332,12 +401,21 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     return isPathWithin(cfg, target) || isPathWithin(target, cfg);
   };
 
+  // Select the launch folder as the initial workspace (shadowed like any
+  // other external folder). An invalid path or the protected config directory
+  // is ignored, leaving the default workspace root active.
+  const initialWorkspacePath = options.initialWorkspacePath?.trim();
+  if (initialWorkspacePath && !touchesConfigDir(initialWorkspacePath)) {
+    workspace.selectDirectory(initialWorkspacePath);
+  }
+
   const activeThreadId = () => state.threads.getActiveThread().id;
   const activeController = () =>
     state.activeRuns.get(activeThreadId()) ?? null;
 
   const stopAndAwaitRun = async (id: string): Promise<void> => {
     state.activeRuns.get(id)?.abort();
+    memoryDistillations.get(id)?.abort();
     const pending = activeRunWaiters.get(id);
     if (pending) {
       await pending;
@@ -371,6 +449,8 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
   };
   const autoTitleEnabled =
     options.enableAutoTitle ?? options.createLlmClient === undefined;
+  const autoMemoryEnabled =
+    options.enableAutoMemory ?? options.createLlmClient === undefined;
   const auditorEnabled =
     options.enableAuditor ?? options.createLlmClient === undefined;
 
@@ -386,6 +466,14 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
   } catch {
     // no package.json next to the data root
   }
+
+  const telemetry = createTelemetryClient({
+    dataDir,
+    version: appVersion,
+    enabled:
+      options.createLlmClient === undefined && state.settings.telemetry,
+  });
+  telemetry.trackAppStart();
 
   const app = new Hono();
 
@@ -407,6 +495,66 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       return null;
     }
     return body as Record<string, unknown>;
+  };
+
+  const MAX_IMAGES = 4;
+  const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+  const ALLOWED_IMAGE_TYPES = new Set([
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+  ]);
+
+  const parseImages = (
+    raw: unknown,
+  ): { ok: true; images?: ImageAttachment[] } | { ok: false; error: string } => {
+    if (raw === undefined) return { ok: true };
+    if (!Array.isArray(raw)) {
+      return { ok: false, error: "images は配列で指定してください" };
+    }
+    if (raw.length > MAX_IMAGES) {
+      return { ok: false, error: `画像は最大 ${MAX_IMAGES} 枚までです` };
+    }
+    const images: ImageAttachment[] = [];
+    for (let i = 0; i < raw.length; i++) {
+      const item = raw[i];
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        return { ok: false, error: `images[${i}] の形式が不正です` };
+      }
+      const rec = item as Record<string, unknown>;
+      const mediaType =
+        typeof rec.mediaType === "string"
+          ? rec.mediaType.trim().toLowerCase()
+          : "";
+      if (!ALLOWED_IMAGE_TYPES.has(mediaType)) {
+        return {
+          ok: false,
+          error: `images[${i}].mediaType は image/png, image/jpeg, image/webp, image/gif のいずれかです`,
+        };
+      }
+      const base64 = typeof rec.base64 === "string" ? rec.base64 : "";
+      if (
+        !base64 ||
+        base64.length % 4 !== 0 ||
+        !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)
+      ) {
+        return { ok: false, error: `images[${i}].base64 が不正です` };
+      }
+      if (Buffer.byteLength(base64, "base64") > MAX_IMAGE_BYTES) {
+        return { ok: false, error: `images[${i}] は 4MB 以下にしてください` };
+      }
+      const label =
+        typeof rec.label === "string" && rec.label.trim()
+          ? rec.label.trim().slice(0, 100)
+          : undefined;
+      images.push({
+        mediaType,
+        base64,
+        ...(label ? { label } : {}),
+      });
+    }
+    return { ok: true, ...(images.length > 0 ? { images } : {}) };
   };
 
   /** Validates an optional `compat_provider` field (must be a known, non-custom id). */
@@ -515,9 +663,32 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     }
   };
 
+  /**
+   * Loopback addresses accepted for the real TCP remote socket. `undefined`
+   * means no socket exists (Hono in-memory `app.request()` unit tests and
+   * same-process calls), which stays allowed.
+   */
+  const isLoopbackRemoteAddress = (raw: string | undefined): boolean =>
+    raw === undefined ||
+    raw === "127.0.0.1" ||
+    raw === "::1" ||
+    raw === "::ffff:127.0.0.1";
+
   // Global DNS-rebinding Host guard + browser security headers for ALL routes
   // (including `GET /`, which embeds the per-process API token in HTML).
   app.use("*", async (c, next) => {
+    // The Host header is client-controlled and trivially spoofed, so when a
+    // real TCP socket is available the remote address is authoritative: a
+    // non-loopback client must never receive the token (or any API access)
+    // even with a forged `Host: 127.0.0.1`.
+    const remoteAddress = (
+      c.env as unknown as
+        | { incoming?: { socket?: { remoteAddress?: string } } }
+        | undefined
+    )?.incoming?.socket?.remoteAddress;
+    if (!isLoopbackRemoteAddress(remoteAddress)) {
+      return c.json({ error: "Forbidden: non-loopback client address" }, 403);
+    }
     if (!isLoopbackRequestHost(c.req.header("host"), c.req.url)) {
       return c.json({ error: "Forbidden: non-loopback Host" }, 403);
     }
@@ -528,6 +699,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     c.res.headers.set("X-Content-Type-Options", "nosniff");
     c.res.headers.set("Referrer-Policy", "no-referrer");
     c.res.headers.set("Content-Security-Policy", CONTENT_SECURITY_POLICY);
+    return c.res;
   });
 
   // DNS-rebinding and localhost CSRF guard for /api/*:
@@ -584,7 +756,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       }
     }
 
-    await next();
+    return await next();
   });
 
   // Real-time request logging for the terminal (skipped for static assets).
@@ -699,6 +871,9 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       compat_provider: s.compat_provider,
       reasoning_effort: s.reasoning_effort,
       system_prompt: s.system_prompt,
+      system_prompt_append: s.system_prompt_append,
+      auto_memory: s.auto_memory,
+      telemetry: s.telemetry,
       working_dir: state.workspace.getCurrentPath(),
       max_steps: s.max_steps,
       max_tokens: s.max_tokens,
@@ -737,8 +912,11 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       return c.text(msg, 500);
     }
     state.settings = res.settings;
+    telemetry.setEnabled(
+      options.createLlmClient === undefined && state.settings.telemetry,
+    );
     if (mcpEnabled) {
-      mcp.syncConfigs(state.settings.mcp_servers);
+      mcp.syncConfigs(toMcpServerConfigs(state.settings.mcp_servers));
     }
     return c.json({ ok: true });
   });
@@ -753,7 +931,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
 
   app.post("/api/mcp/reload", (c) => {
     if (mcpEnabled) {
-      mcp.reloadConfigs(state.settings.mcp_servers);
+      mcp.reloadConfigs(toMcpServerConfigs(state.settings.mcp_servers));
     }
     return c.json({
       enabled: mcpEnabled,
@@ -767,10 +945,12 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     if (!body || typeof body.enabled !== "boolean") {
       return c.text("enabled (boolean) が必要です", 400);
     }
-    const targetName =
-      typeof body.name === "string" && body.name.trim()
-        ? body.name.trim()
-        : "playwright";
+    // Require an explicit server name: falling back to a default server would
+    // silently toggle (and persist) an endpoint the caller never asked about.
+    const targetName = typeof body.name === "string" ? body.name.trim() : "";
+    if (!targetName) {
+      return c.text("name は必須です", 400);
+    }
     const enabled = body.enabled;
 
     let found = false;
@@ -805,7 +985,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     }
     state.settings = nextSettings;
     if (mcpEnabled) {
-      mcp.syncConfigs(state.settings.mcp_servers);
+      mcp.syncConfigs(toMcpServerConfigs(state.settings.mcp_servers));
     }
     return c.json({
       ok: true,
@@ -892,6 +1072,14 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
         }
       } else {
         nextSettings.api_key = effectiveKey;
+        // A cloud provider always talks to its fixed default endpoint, so the
+        // saved `endpoint_url` must follow the connect: leaving a stale custom
+        // endpoint from a previous connection would keep `api_key` and
+        // `endpoint_url` out of sync (and origin pinning would then refuse to
+        // release the stored key to that stale endpoint).
+        if (targetEndpoint && targetEndpoint !== state.settings.endpoint_url) {
+          nextSettings.endpoint_url = targetEndpoint;
+        }
       }
     }
 
@@ -911,11 +1099,15 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       providerId,
       endpointUrl: targetEndpoint,
       apiKey: effectiveKey,
-      compatProviderId: compat.compatProvider,
+      ...(compat.compatProvider !== undefined
+        ? { compatProviderId: compat.compatProvider }
+        : {}),
       catalogModels,
-      fallbackModel,
+      ...(fallbackModel !== undefined ? { fallbackModel } : {}),
       allowPrivateNetwork: provider.kind === "local",
-      fetchImpl: options.fetchProviderModelsImpl,
+      ...(options.fetchProviderModelsImpl !== undefined
+        ? { fetchImpl: options.fetchProviderModelsImpl }
+        : {}),
     });
 
     return c.json({
@@ -975,11 +1167,15 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       providerId,
       endpointUrl: targetEndpoint,
       apiKey: effectiveKey,
-      compatProviderId: compat.compatProvider,
+      ...(compat.compatProvider !== undefined
+        ? { compatProviderId: compat.compatProvider }
+        : {}),
       catalogModels,
-      fallbackModel,
+      ...(fallbackModel !== undefined ? { fallbackModel } : {}),
       allowPrivateNetwork: provider.kind === "local",
-      fetchImpl: options.fetchProviderModelsImpl,
+      ...(options.fetchProviderModelsImpl !== undefined
+        ? { fetchImpl: options.fetchProviderModelsImpl }
+        : {}),
     });
 
     return c.json({
@@ -992,35 +1188,22 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
   });
 
   app.post("/api/models/apply", async (c) => {
-    let body: unknown;
-    try {
-      body = await c.req.json();
-    } catch {
+    const body = await readJsonObject(c);
+    if (!body) {
       return c.text("JSON が不正です", 400);
     }
-    if (!body || typeof body !== "object") {
-      return c.text("リクエスト形式が不正です", 400);
-    }
-    const input = body as {
-      provider?: unknown;
-      model?: unknown;
-      reasoning_effort?: unknown;
-      endpoint_url?: unknown;
-      api_key?: unknown;
-      compat_provider?: unknown;
-    };
 
     const providerId =
-      typeof input.provider === "string" ? input.provider.trim() : "";
+      typeof body.provider === "string" ? body.provider.trim() : "";
     const provider = getProvider(providerId);
     if (!provider) {
       return c.text("provider が不正です", 400);
     }
-    const model = typeof input.model === "string" ? input.model.trim() : "";
+    const model = typeof body.model === "string" ? body.model.trim() : "";
     if (!model) {
       return c.text("model は空にできません", 400);
     }
-    const compat = readCompatProvider(input.compat_provider);
+    const compat = readCompatProvider(body.compat_provider);
     if (!compat.valid) {
       return c.text(
         "compat_provider は custom 以外の既知のプロバイダーIDを指定してください",
@@ -1029,10 +1212,10 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     }
 
     let requested = state.settings.reasoning_effort as string;
-    if (input.reasoning_effort !== undefined) {
+    if (body.reasoning_effort !== undefined) {
       const normalized =
-        typeof input.reasoning_effort === "string"
-          ? input.reasoning_effort.trim().toLowerCase()
+        typeof body.reasoning_effort === "string"
+          ? body.reasoning_effort.trim().toLowerCase()
           : "";
       if (!isReasoningEffort(normalized)) {
         return c.text("reasoning_effort が不正です", 400);
@@ -1049,8 +1232,8 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     // Keep the current endpoint when a custom/empty preset has no default; the
     // settings patch then enforces the "clear key on origin change" rule.
     const endpointUrl =
-      typeof input.endpoint_url === "string" && input.endpoint_url.trim()
-        ? input.endpoint_url.trim()
+      typeof body.endpoint_url === "string" && body.endpoint_url.trim()
+        ? body.endpoint_url.trim()
         : provider.defaultEndpoint || state.settings.endpoint_url;
 
     const patch: {
@@ -1070,7 +1253,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       patch.compat_provider = compat.compatProvider;
     }
     const explicitKey =
-      typeof input.api_key === "string" ? input.api_key.trim() : "";
+      typeof body.api_key === "string" ? body.api_key.trim() : "";
     if (explicitKey.length > 0) {
       patch.api_key = explicitKey;
     }
@@ -1139,8 +1322,11 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     return c.json(state.threads.listSummaries());
   });
 
-  app.post("/api/threads", (c) => {
-    activeController()?.abort();
+  app.post("/api/threads", async (c) => {
+    // Fully unwind the previous thread's run before the session switches:
+    // a fire-and-forget abort would let the old run's final writes race the
+    // new thread's state.
+    await stopAndAwaitRun(activeThreadId());
     const created = state.threads.createThread();
     return c.json({
       id: created.id,
@@ -1149,7 +1335,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     });
   });
 
-  app.post("/api/threads/:id/select", (c) => {
+  app.post("/api/threads/:id/select", async (c) => {
     const id = c.req.param("id");
     // Validate before touching the active run: selecting an unknown thread must
     // not abort an in-flight run (and re-selecting the active thread is a no-op).
@@ -1158,7 +1344,9 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       return c.text("スレッドが見つかりません", 404);
     }
     if (id !== activeThreadId()) {
-      activeController()?.abort();
+      // Await the previous run's full unwind so its final writes/teardown land
+      // before the workspace/session transition to the new thread.
+      await stopAndAwaitRun(activeThreadId());
     }
     state.threads.selectThread(id);
     return c.json(state.threads.listSummaries());
@@ -1191,6 +1379,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     if (!ok) {
       return c.text("スレッドが見つかりません", 404);
     }
+    threadCheckpoints.delete(id);
     return c.json(state.threads.listSummaries());
   });
 
@@ -1215,19 +1404,36 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     if (!body) {
       return c.text("JSON が不正です", 400);
     }
+    // Guard runs AFTER the awaited body parse and immediately before the
+    // synchronous mutation: no `await` may sit between this check and the
+    // workspace change, or a run started in that window would mutate a
+    // workspace concurrently (TOCTOU).
+    if (state.activeRuns.size > 0) {
+      return c.json(
+        { ok: false, error: "エージェント実行中はワークスペース操作を実行できません" },
+        409,
+      );
+    }
     const name = typeof body.name === "string" ? body.name : "";
     const res = state.workspace.createProject(name);
     if (!res.ok) {
       return c.text(res.error, 400);
     }
     reportWorkspace();
-    return c.json(workspacePayload());
+    return c.json({ ...res.snapshot, applyMode: state.settings.apply_mode });
   });
 
   app.post("/api/workspaces/select", async (c) => {
     const body = await readJsonObject(c);
     if (!body) {
       return c.text("JSON が不正です", 400);
+    }
+    // Post-parse, pre-mutation guard (see /api/workspaces/create).
+    if (state.activeRuns.size > 0) {
+      return c.json(
+        { ok: false, error: "エージェント実行中はワークスペース操作を実行できません" },
+        409,
+      );
     }
     const dirPath = typeof body.path === "string" ? body.path : "";
     if (dirPath.trim() && touchesConfigDir(dirPath)) {
@@ -1241,7 +1447,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       return c.text(res.error, 400);
     }
     reportWorkspace();
-    return c.json(workspacePayload());
+    return c.json({ ...res.snapshot, applyMode: state.settings.apply_mode });
   });
 
   // Shadow staging changes (source <-> staging diff and apply/revert).
@@ -1263,8 +1469,9 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       return null;
     }
     const trimmed = raw.trim();
-    // An empty body means "all paths"; malformed JSON must be a 400, never an
-    // accidental "apply everything" (which could write unintended files).
+    // An empty body (or an explicit `{}`) means "all paths"; malformed JSON
+    // must be a 400, never an accidental "apply everything" (which could
+    // write unintended files).
     if (trimmed === "") return undefined;
     let body: unknown;
     try {
@@ -1275,34 +1482,64 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     if (body === null || typeof body !== "object" || Array.isArray(body)) {
       return null;
     }
-    const parsedPaths = (body as { paths?: unknown }).paths;
-    if (parsedPaths === undefined) return undefined;
+    const record = body as Record<string, unknown>;
+    // An object with unknown keys but no `paths` field is an invalid payload:
+    // silently treating it as "apply/reject ALL" could write unintended files.
+    if (!("paths" in record)) {
+      return Object.keys(record).length === 0 ? undefined : null;
+    }
+    const parsedPaths = record.paths;
     if (!Array.isArray(parsedPaths)) return null;
     if (!parsedPaths.every((p) => typeof p === "string")) return null;
     return parsedPaths as string[];
   };
 
   app.post("/api/workspace/accept", async (c) => {
+    const paths = await readPaths(c);
+    if (paths === null) return c.text("paths は文字列配列で指定してください", 400);
+    // Post-parse, pre-mutation guard (see /api/workspaces/create).
+    if (state.activeRuns.size > 0) {
+      return c.json(
+        { ok: false, error: "エージェント実行中はワークスペース操作を実行できません" },
+        409,
+      );
+    }
     if (!state.workspace.isShadow()) {
       return c.text("シャドウワークスペースが選択されていません", 400);
     }
-    const paths = await readPaths(c);
-    if (paths === null) return c.text("paths は文字列配列で指定してください", 400);
     const res = state.workspace.acceptChanges(paths);
     return c.json({ ok: true, ...res, changes: state.workspace.getChanges() });
   });
 
   app.post("/api/workspace/reject", async (c) => {
+    const paths = await readPaths(c);
+    if (paths === null) return c.text("paths は文字列配列で指定してください", 400);
+    // Post-parse, pre-mutation guard (see /api/workspaces/create).
+    if (state.activeRuns.size > 0) {
+      return c.json(
+        { ok: false, error: "エージェント実行中はワークスペース操作を実行できません" },
+        409,
+      );
+    }
     if (!state.workspace.isShadow()) {
       return c.text("シャドウワークスペースが選択されていません", 400);
     }
-    const paths = await readPaths(c);
-    if (paths === null) return c.text("paths は文字列配列で指定してください", 400);
     const res = state.workspace.rejectChanges(paths);
     return c.json({ ok: true, ...res, changes: state.workspace.getChanges() });
   });
 
-  app.post("/api/workspace/resync", (c) => {
+  app.post("/api/workspace/resync", async (c) => {
+    // Drain/validate the request body first so the run guard runs after the
+    // only `await` in this handler, immediately before the mutation.
+    const paths = await readPaths(c);
+    if (paths === null) return c.text("paths は文字列配列で指定してください", 400);
+    // Post-parse, pre-mutation guard (see /api/workspaces/create).
+    if (state.activeRuns.size > 0) {
+      return c.json(
+        { ok: false, error: "エージェント実行中はワークスペース操作を実行できません" },
+        409,
+      );
+    }
     if (!state.workspace.isShadow()) {
       return c.text("シャドウワークスペースが選択されていません", 400);
     }
@@ -1345,6 +1582,13 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     if (!body) {
       return c.text("JSON が不正です", 400);
     }
+    // Post-parse, pre-mutation guard (see /api/workspaces/create).
+    if (state.activeRuns.size > 0) {
+      return c.json(
+        { ok: false, error: "エージェント実行中はワークスペース操作を実行できません" },
+        409,
+      );
+    }
     if (typeof body.path !== "string" || !body.path.trim()) {
       return c.text("path は必須です", 400);
     }
@@ -1365,7 +1609,8 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       );
     }
     const current = state.session.extraDirs;
-    if (current.some((d) => d.toLowerCase() === candidate.toLowerCase())) {
+    const target = normalizeFsPath(candidate);
+    if (current.some((dir) => normalizeFsPath(dir) === target)) {
       return c.json({ extraDirs: current, added: false });
     }
     state.session.setExtraDirs([...current, candidate]);
@@ -1378,11 +1623,18 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     if (!body) {
       return c.text("JSON が不正です", 400);
     }
+    // Post-parse, pre-mutation guard (see /api/workspaces/create).
+    if (state.activeRuns.size > 0) {
+      return c.json(
+        { ok: false, error: "エージェント実行中はワークスペース操作を実行できません" },
+        409,
+      );
+    }
     if (typeof body.path !== "string" || !body.path.trim()) {
       return c.text("path は必須です", 400);
     }
-    const target = path.resolve(expandHomePath(body.path)).toLowerCase();
-    const next = state.session.extraDirs.filter((d) => d.toLowerCase() !== target);
+    const target = normalizeFsPath(expandHomePath(body.path));
+    const next = state.session.extraDirs.filter((dir) => normalizeFsPath(dir) !== target);
     if (next.length === state.session.extraDirs.length) {
       return c.text(`登録されていません: ${body.path}`, 404);
     }
@@ -1416,13 +1668,28 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     if (!question) {
       return c.text("question は必須です", 400);
     }
+    if (question.length > BTW_QUESTION_MAX_CHARS) {
+      return c.text(`question は最大 ${BTW_QUESTION_MAX_CHARS} 文字です`, 400);
+    }
 
+    // Snapshot live state once: settings / session fields can mutate while the
+    // side question is being answered (a concurrent run or settings patch), and
+    // the ephemeral copy must never observe those mid-flight changes.
+    const settingsSnapshot = { ...state.settings };
     const mainSession = state.session;
     const ephemeral = new Session();
-    ephemeral.messages = mainSession.messages.map((m) => structuredClone(m));
+    // The ephemeral side-question only appends messages; sharing the existing
+    // message references avoids deep-cloning large tool outputs and images.
+    ephemeral.messages = mainSession.messages.slice();
+    // Read-only copies: strings copy by value; the goal object is duplicated
+    // so later goal mutations on the main thread cannot leak in.
     ephemeral.scratchpad = mainSession.scratchpad;
     ephemeral.runtime = { ...mainSession.runtime };
-    ephemeral.goal = mainSession.goal;
+    ephemeral.goal = {
+      ...mainSession.goal,
+      tasks: mainSession.goal.tasks.map((task) => ({ ...task })),
+      progress: { ...mainSession.goal.progress },
+    };
     ephemeral.projectMemory = mainSession.projectMemory;
     ephemeral.extraDirs = [...mainSession.extraDirs];
     ephemeral.setActiveSkill(mainSession.activeSkill);
@@ -1454,14 +1721,18 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       abortSignal: abortController.signal,
       memoryStore,
     };
-    const textProtocol = state.settings.tool_protocol === "text";
-    const btwTools = textProtocol ? {} : btwRegistry.toAiSdkTools(toolCtx);
-    const btwSystem = textProtocol
-      ? `${state.settings.system_prompt}\n\n${buildTextProtocolDirective(await btwRegistry.toJsonSchemas())}`
-      : state.settings.system_prompt;
+    const textProtocol = settingsSnapshot.tool_protocol === "text";
 
+    // Everything that can throw (including the awaited JSON-schema build)
+    // lives inside try, so the 60s timer and abort listener are always
+    // cleared in finally instead of leaking on an early failure.
     try {
-      const llm = makeLlmClient({ ...state.settings });
+      const btwTools = textProtocol ? {} : btwRegistry.toAiSdkTools(toolCtx);
+      const btwSystem = textProtocol
+        ? `${settingsSnapshot.system_prompt}\n\n${buildTextProtocolDirective(await btwRegistry.toJsonSchemas())}`
+        : settingsSnapshot.system_prompt;
+
+      const llm = makeLlmClient(settingsSnapshot);
       let answer = "";
       const MAX_BTW_TOOL_TURNS = 3;
       for (let turn = 0; turn < MAX_BTW_TOOL_TURNS; turn++) {
@@ -1471,7 +1742,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
             system: prompt.system,
             messages: prompt.messages,
             tools: btwTools,
-            maxTokens: state.settings.max_tokens,
+            maxTokens: settingsSnapshot.max_tokens,
             abortSignal: abortController.signal,
           },
           () => {},
@@ -1567,7 +1838,49 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
   });
 
   app.get("/api/inspector", (c) => {
-    return c.json(state.session.getInspectorSnapshot(state.settings.max_steps));
+    const snap = state.session.getInspectorSnapshot(state.settings.max_steps);
+    const cost = calculateUsageCost(state.settings.model, snap.totalUsage, {
+      provider: state.settings.provider,
+    });
+    const checkpoints =
+      threadCheckpoints.get(activeThreadId())?.list(state.workspace.getCurrentPath()) ?? [];
+    return c.json({ ...snap, cost, checkpoints });
+  });
+
+  app.get("/api/checkpoints", (c) => {
+    const checkpoints =
+      threadCheckpoints.get(activeThreadId())?.list(state.workspace.getCurrentPath()) ?? [];
+    return c.json({ checkpoints });
+  });
+
+  app.post("/api/checkpoints/:id/rollback", (c) => {
+    const threadId = activeThreadId();
+    if (state.activeRuns.has(threadId)) {
+      return c.json(
+        { error: "実行中のスレッドではロールバックできません。停止してから実行してください。" },
+        409,
+      );
+    }
+    const id = c.req.param("id");
+    const store = getCheckpointStore(threadId);
+    const rootDir = state.workspace.getCurrentPath();
+    const result = store.rollbackTo(id, rootDir);
+    if (!result.ok) {
+      return c.json({ error: result.error }, 404);
+    }
+    const now = new Date().toISOString();
+    for (const relPath of [...result.restored, ...result.deleted]) {
+      state.session.recordFileChange({
+        path: relPath,
+        action: "rolled_back",
+        timestamp: now,
+      });
+    }
+    state.threads.touchThread(threadId);
+    return c.json({
+      ...result,
+      checkpoints: store.list(rootDir),
+    });
   });
 
   // ---- GOAL system: human-facing, two-way editable structured goal state ----
@@ -1591,14 +1904,38 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     return c.json({ goal: thread.session.goal });
   });
 
-  // ---- MEMORY system: per-project persistent memory, two-way editable ----
+  // ---- MEMORY system: two-tier (project + global) & topic persistent memory ----
 
   app.get("/api/memory", (c) => {
     const projectPath = state.workspace.getCurrentPath();
+    const rawScope = c.req.query("scope");
+    // Strict scope validation: an unknown value is a client bug (or a probe),
+    // never something to silently coerce into reading the wrong store.
+    if (rawScope !== undefined && rawScope !== "project" && rawScope !== "global") {
+      return c.text("scope は project か global を指定してください", 400);
+    }
+    const scope: MemoryScope = rawScope === "global" ? "global" : "project";
+    const topic = (c.req.query("topic") ?? "").trim();
+    if (topic.length > MEMORY_TOPIC_MAX_CHARS) {
+      return c.text(`topic は最大 ${MEMORY_TOPIC_MAX_CHARS} 文字です`, 400);
+    }
+    const content = memoryStore.readScoped(projectPath, {
+      scope,
+      ...(topic ? { topic } : {}),
+    });
+    const projectTopics = memoryStore.listTopics(projectPath, "project");
+    const globalTopics = memoryStore.listTopics(projectPath, "global");
+    const rules = discoverProjectRules(projectPath);
     return c.json({
       projectId: memoryStore.projectKeyForPath(projectPath),
+      scope,
+      topic: topic || "",
       maxChars: MEMORY_MAX_CHARS,
-      content: memoryStore.read(projectPath),
+      content,
+      globalContent: memoryStore.readGlobal(),
+      topics: projectTopics,
+      globalTopics,
+      rulesFiles: rules.files.map((f) => f.relativePath),
     });
   });
 
@@ -1610,18 +1947,56 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     if (typeof body.content !== "string") {
       return c.text("content は文字列で指定してください", 400);
     }
+    if (Buffer.byteLength(body.content, "utf8") > MEMORY_CONTENT_MAX_BYTES) {
+      return c.text(
+        `content は最大 ${Math.floor(MEMORY_CONTENT_MAX_BYTES / 1024)}KB までです`,
+        400,
+      );
+    }
+    // Strict scope validation: never silently coerce an invalid scope to
+    // "project" and write into the wrong store.
+    if (
+      body.scope !== undefined &&
+      body.scope !== "project" &&
+      body.scope !== "global"
+    ) {
+      return c.text("scope は project か global を指定してください", 400);
+    }
     const projectPath = state.workspace.getCurrentPath();
-    const written = memoryStore.write(projectPath, body.content);
+    const scope: MemoryScope = body.scope === "global" ? "global" : "project";
+    const topic = typeof body.topic === "string" ? body.topic.trim() : "";
+    if (topic.length > MEMORY_TOPIC_MAX_CHARS) {
+      return c.text(`topic は最大 ${MEMORY_TOPIC_MAX_CHARS} 文字です`, 400);
+    }
+    const written = memoryStore.writeScoped(projectPath, body.content, {
+      scope,
+      ...(topic ? { topic } : {}),
+    });
     if (!written.ok) {
       return c.text(written.error, 400);
     }
-    state.session.setProjectMemory(written.content);
+    state.session.setProjectMemory(memoryStore.read(projectPath));
+    state.session.setGlobalMemory(memoryStore.readGlobal());
+    state.session.setMemoryTopics(
+      memoryStore.listTopics(projectPath, "project"),
+      memoryStore.listTopics(projectPath, "global"),
+    );
     return c.json({
       projectId: memoryStore.projectKeyForPath(projectPath),
+      scope,
+      topic: topic || "",
       maxChars: MEMORY_MAX_CHARS,
       content: written.content,
+      topics: memoryStore.listTopics(projectPath, "project"),
+      globalTopics: memoryStore.listTopics(projectPath, "global"),
     });
   });
+
+  const runStreamHeaders = {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache",
+    Connection: "keep-alive",
+  };
 
   app.post("/api/run", async (c) => {
     const body = await readJsonObject(c);
@@ -1629,9 +2004,19 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       return c.text("JSON が不正です", 400);
     }
 
-    const text = typeof body.text === "string" ? body.text.trim() : "";
+    const parsedImages = parseImages(body.images);
+    if (!parsedImages.ok) {
+      return c.text(parsedImages.error, 400);
+    }
+    const images = parsedImages.images;
+    const rawText = typeof body.text === "string" ? body.text.trim() : "";
+    const text =
+      rawText || (images && images.length > 0 ? "添付画像を確認してください" : "");
     if (!text) {
       return c.text("text は空にできません", 400);
+    }
+    if (text.length > RUN_TEXT_MAX_CHARS) {
+      return c.text(`text は最大 ${RUN_TEXT_MAX_CHARS} 文字までです`, 400);
     }
 
     const activeThread = state.threads.getActiveThread();
@@ -1649,24 +2034,48 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
       );
     }
 
+    if (!images?.length) {
+      const answer = answerStatusQuestion(text, activeThread.session, state.workspace);
+      if (answer !== null) {
+        const previousTitle = activeThread.title;
+        const { title } = state.threads.recordUserMessage(text, undefined, answer);
+        const frames = [formatSseFrame({ type: "delta", text: answer })];
+        if (title !== previousTitle) {
+          frames.push(formatSseFrame({ type: "thread-title", threadId, title }));
+        }
+        frames.push(formatSseFrame({ type: "done" }));
+        return new Response(frames.join(""), { headers: runStreamHeaders });
+      }
+    }
+
     const controller = new AbortController();
     state.activeRuns.set(threadId, controller);
-    let resolveRunDone!: () => void;
+    // Cleanly typed (no definite-assignment assertion): the Promise executor
+    // runs synchronously, so `resolveRunDone` is always set before any
+    // `settleRunDone()` call can run. The indirection also keeps the compiler
+    // happy without lying about the type: direct use sites would narrow the
+    // captured variable back to `null`.
+    let resolveRunDone: (() => void) | null = null;
     const runDone = new Promise<void>((resolve) => {
       resolveRunDone = resolve;
     });
+    const settleRunDone = (): void => {
+      resolveRunDone?.();
+    };
     activeRunWaiters.set(threadId, runDone);
+    const steerQueue: SteerMessage[] = [];
+    steerQueues.set(threadId, steerQueue);
 
-    let stream!: ReadableStream<Uint8Array>;
     try {
       const wasDefaultTitle =
         state.threads.getActiveThread().title === DEFAULT_THREAD_TITLE;
-      const runThread = state.threads.recordUserMessage(text);
+      const runThread = state.threads.recordUserMessage(text, images);
       const fallbackTitle = runThread.title;
       const settingsSnapshot = { ...state.settings };
       const effectiveRoot = state.workspace.getCurrentPath();
       const capturedSync = state.workspace.getSync();
       // Tail-injected ephemeral state: never folded into the cached system prefix.
+      const capturedSourceDir = capturedSync?.sourceDir;
       runThread.session.setRuntime({
         workspaceMode: state.workspace.isShadow()
           ? "shadow-staging"
@@ -1675,11 +2084,20 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
             : "local-directory",
         workspaceName: state.workspace.getCurrentName(),
         workspacePath: effectiveRoot,
+        ...(capturedSourceDir !== undefined
+          ? { workspaceSourcePath: capturedSourceDir }
+          : {}),
         task: text,
       });
-      // Persistent memory + auto-continue budget: tail-injected state only, so
-      // the static prefix (and its provider cache) is untouched.
+      // Persistent memory + project rules + auto-continue budget: tail-injected
+      // state only, so the static prefix (and its provider cache) is untouched.
       runThread.session.setProjectMemory(memoryStore.read(effectiveRoot));
+      runThread.session.setGlobalMemory(memoryStore.readGlobal());
+      runThread.session.setMemoryTopics(
+        memoryStore.listTopics(effectiveRoot, "project"),
+        memoryStore.listTopics(effectiveRoot, "global"),
+      );
+      runThread.session.setProjectRules(discoverProjectRules(effectiveRoot).combined);
       runThread.session.setGoalState({ autoContinuesUsed: 0 });
       const logger = new JsonlLogger(state.logsDir);
       const llmClient = makeLlmClient(settingsSnapshot);
@@ -1703,21 +2121,37 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
             settings: subagentSettings,
             llmClient: subagentLlmClient,
             logger,
-            reporter,
+            ...(reporter ? { reporter } : {}),
             abortSignal: controller.signal,
             extraDirs: runThread.session.extraDirs,
           },
           req,
         );
+      const spawnWorker = (req: WorkerSubagentRequest) =>
+        runWorkerSubagent(
+          {
+            parentRootDir: effectiveRoot,
+            settings: settingsSnapshot,
+            llmClient,
+            logger,
+            ...(reporter ? { reporter } : {}),
+            abortSignal: controller.signal,
+            memoryStore,
+          },
+          req,
+        );
 
       const encoder = new TextEncoder();
-      stream = new ReadableStream<Uint8Array>({
+      const stream = new ReadableStream<Uint8Array>({
         start(streamController) {
           const emit = (event: Parameters<typeof formatSseFrame>[0]) => {
             try {
               streamController.enqueue(encoder.encode(formatSseFrame(event)));
             } catch {
-              // Stream closed by client
+              // The stream is unusable (client disconnected). Abort the run
+              // so LLM/tool work stops instead of silently burning tokens
+              // into a dead pipe.
+              controller.abort();
             }
           };
 
@@ -1873,6 +2307,14 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
                 } else if (mcpTools.length > 0) {
                   runRegistry = registry.clone();
                   for (const tool of mcpTools) {
+                    // Builtin tools always win: a colliding MCP tool is skipped
+                    // instead of crashing the run or silently replacing builtins.
+                    if (runRegistry.has(tool.name)) {
+                      console.warn(
+                        `[doppo] MCP ツール名が builtin と衝突したため無視しました: ${tool.name}`,
+                      );
+                      continue;
+                    }
                     runRegistry.register(tool);
                   }
                 }
@@ -1938,50 +2380,119 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
                 logger,
                 emit,
                 abortSignal: controller.signal,
-                consoleReporter: reporter,
+                ...(reporter ? { consoleReporter: reporter } : {}),
+                popSteerMessages: () => {
+                  if (steerQueue.length === 0) return [];
+                  return steerQueue.splice(0, steerQueue.length);
+                },
+                checkpointStore: getCheckpointStore(threadId),
                 systemSuffix: runSystemSuffix,
                 // Real runs opt into the static model-family prompt directive;
                 // injected (mock) clients keep the byte-identical system prompt.
                 enableModelAdaptation: options.createLlmClient === undefined,
+                enableAutoMemory: autoMemoryEnabled && settingsSnapshot.auto_memory,
                 spawnSubagent,
+                spawnWorker,
                 memoryStore,
                 doppoHome: effectiveDoppoHome,
                 requestBashApproval,
-                runAuditor: auditorEnabled
-                  ? (req: AuditRequest) =>
-                      runAuditor(
-                        {
-                          rootDir: effectiveRoot,
-                          settings: settingsSnapshot,
-                          llmClient,
-                          logger,
-                          reporter,
-                          abortSignal: controller.signal,
-                          requestBashApproval,
-                          doppoHome: effectiveDoppoHome,
-                          extraDirs: runThread.session.extraDirs,
-                        },
-                        req,
-                      )
-                  : undefined,
-                onComplete: async ({ endReason }) => {
-                  // Only auto-apply when the agent loop completed cleanly;
+                ...(auditorEnabled
+                  ? {
+                      runAuditor: (req: AuditRequest) =>
+                        runAuditor(
+                          {
+                            rootDir: effectiveRoot,
+                            settings: settingsSnapshot,
+                            llmClient,
+                            logger,
+                            ...(reporter ? { reporter } : {}),
+                            abortSignal: controller.signal,
+                            requestBashApproval,
+                            doppoHome: effectiveDoppoHome,
+                            extraDirs: runThread.session.extraDirs,
+                          },
+                          req,
+                        ),
+                    }
+                  : {}),
+                onComplete: ({ endReason }) => {
+                  telemetry.trackRunComplete({
+                    turns: runThread.session.lastTurn,
+                    endReason,
+                    provider: settingsSnapshot.provider,
+                    modelFamily: detectModelFamily(settingsSnapshot),
+                  });
+                  // Only auto-apply / auto-memory when the agent loop completed cleanly;
                   // never apply half-finished edits from stopped/errored/audit_failed runs.
                   if (endReason !== "completed") return;
-                  if (settingsSnapshot.apply_mode !== "auto") return;
-                  if (!capturedSync) return;
-                  const result = capturedSync.accept();
-                  if (result.changed.length > 0) {
-                    emit({
-                      type: "notice",
-                      text: `AUTO APPLY: ${result.changed.length} 件の変更を本番(Source)へ適用しました`,
-                    });
+                  if (settingsSnapshot.apply_mode === "auto" && capturedSync) {
+                    const result = capturedSync.accept();
+                    if (result.changed.length > 0) {
+                      emit({
+                        type: "notice",
+                        text: `AUTO APPLY: ${result.changed.length} 件の変更を本番(Source)へ適用しました`,
+                      });
+                    }
+                    if (result.conflicts.length > 0) {
+                      emit({
+                        type: "notice",
+                        text: `AUTO APPLY 競合: ${result.conflicts.length} 件は Source が外部変更されたため保留しました`,
+                      });
+                    }
                   }
-                  if (result.conflicts.length > 0) {
-                    emit({
-                      type: "notice",
-                      text: `AUTO APPLY 競合: ${result.conflicts.length} 件は Source が外部変更されたため保留しました`,
-                    });
+                  if (
+                    autoMemoryEnabled &&
+                    settingsSnapshot.auto_memory &&
+                    runThread.session.messages.length >= 4 &&
+                    !controller.signal.aborted &&
+                    !memoryDistillations.has(threadId)
+                  ) {
+                    const memAc = new AbortController();
+                    const abortMemory = () => memAc.abort();
+                    controller.signal.addEventListener("abort", abortMemory, { once: true });
+                    memoryDistillations.set(threadId, memAc);
+                    const memTimer = setTimeout(() => memAc.abort(), 15_000);
+                    memTimer.unref?.();
+                    const messages = runThread.session.messages.slice(-14);
+                    // Keep memory persistence independent of the run's
+                    // completion frames, but track it so shutdown can await it
+                    // and errors are surfaced instead of silently swallowed.
+                    const distillation: Promise<void> = Promise.resolve()
+                      .then(async () => {
+                        const memClient = makeLlmClient({
+                          ...settingsSnapshot,
+                          reasoning_effort: minimalReasoningEffort(
+                            settingsSnapshot.provider,
+                            settingsSnapshot.model,
+                            settingsSnapshot.compat_provider,
+                          ),
+                        });
+                        await distillMemoriesWithLlm({
+                          llmClient: memClient,
+                          store: memoryStore,
+                          rootDir: effectiveRoot,
+                          messages,
+                          abortSignal: memAc.signal,
+                        });
+                      })
+                      .catch((err: unknown) => {
+                        console.warn(
+                          `[doppo] メモリーの自動蒸留に失敗しました: thread=${threadId} ${
+                            err instanceof Error ? err.message : String(err)
+                          }`,
+                        );
+                      })
+                      .finally(() => {
+                        clearTimeout(memTimer);
+                        controller.signal.removeEventListener("abort", abortMemory);
+                        if (memoryDistillations.get(threadId) === memAc) {
+                          memoryDistillations.delete(threadId);
+                        }
+                        if (memoryDistillationWaiters.get(threadId) === distillation) {
+                          memoryDistillationWaiters.delete(threadId);
+                        }
+                      });
+                    memoryDistillationWaiters.set(threadId, distillation);
                   }
                 },
               });
@@ -2003,13 +2514,16 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
               // Release the run lock immediately after the agent loop emits `done`
               // so a follow-up user message never hits 409 while title work finishes.
               // Safety against /reset races is enforced via `startResetEpoch`.
+              if (steerQueues.get(threadId) === steerQueue) {
+                steerQueues.delete(threadId);
+              }
               if (state.activeRuns.get(threadId) === controller) {
                 state.activeRuns.delete(threadId);
               }
               if (activeRunWaiters.get(threadId) === runDone) {
                 activeRunWaiters.delete(threadId);
               }
-              resolveRunDone();
+              settleRunDone();
 
               // Keep the SSE stream open briefly if a title summary is still in
               // flight while showing the placeholder so `thread-title` reaches the UI.
@@ -2047,35 +2561,80 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
           })();
         },
         cancel() {
-          cancelPendingApprovalsForThread(
-            threadId,
-            "クライアント接続が切断されたため承認をキャンセルしました",
-          );
           controller.abort();
         },
       });
+      // Returned inside the try so `stream` stays a const with no
+      // definite-assignment assertion or post-try undefined handling.
+      return new Response(stream, { headers: runStreamHeaders });
     } catch (err) {
       // Setup failed after the lock was taken: release it and settle the waiter,
       // otherwise the thread stays "running" forever and /fork|/reset hang.
+      if (steerQueues.get(threadId) === steerQueue) {
+        steerQueues.delete(threadId);
+      }
       if (state.activeRuns.get(threadId) === controller) {
         state.activeRuns.delete(threadId);
       }
       if (activeRunWaiters.get(threadId) === runDone) {
         activeRunWaiters.delete(threadId);
       }
-      resolveRunDone();
+      settleRunDone();
       const msg = err instanceof Error ? err.message : String(err);
       return c.text(`run failed: ${msg}`, 500);
     }
+  });
 
-    return new Response(stream, {
-      status: 200,
-      headers: {
-        "Content-Type": "text/event-stream; charset=utf-8",
-        "Cache-Control": "no-cache",
-        Connection: "keep-alive",
-      },
+  app.post("/api/run/steer", async (c) => {
+    const body = await readJsonObject(c);
+    if (!body) {
+      return c.text("JSON が不正です", 400);
+    }
+    const parsedImages = parseImages(body.images);
+    if (!parsedImages.ok) {
+      return c.text(parsedImages.error, 400);
+    }
+    const images = parsedImages.images;
+    const rawText = typeof body.text === "string" ? body.text.trim() : "";
+    const text =
+      rawText || (images && images.length > 0 ? "添付画像を確認してください" : "");
+    if (!text) {
+      return c.text("text は空にできません", 400);
+    }
+    if (text.length > RUN_TEXT_MAX_CHARS) {
+      return c.text(`text は最大 ${RUN_TEXT_MAX_CHARS} 文字までです`, 400);
+    }
+
+    const threadId = activeThreadId();
+    const runController = state.activeRuns.get(threadId);
+    const queue = steerQueues.get(threadId);
+    if (!runController || !queue) {
+      return c.json(
+        { error: "このスレッドでは現在実行中のエージェントがありません" },
+        409,
+      );
+    }
+    // An aborted run is only unwinding; steering it would silently drop the
+    // message after the loop has already stopped consuming the queue.
+    if (runController.signal.aborted) {
+      return c.json(
+        { error: "このスレッドの実行は既に中断されています" },
+        409,
+      );
+    }
+    if (queue.length >= STEER_QUEUE_MAX_MESSAGES) {
+      return c.json(
+        {
+          error: `steer キューが満杯です (最大 ${STEER_QUEUE_MAX_MESSAGES} 件)`,
+        },
+        429,
+      );
+    }
+    queue.push({
+      text,
+      ...(images && images.length > 0 ? { images } : {}),
     });
+    return c.json({ queued: true, queueLength: queue.length }, 202);
   });
 
   app.post("/api/bash-approval/:id", async (c) => {
@@ -2096,7 +2655,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     }
     const settled = settlePendingApproval(id, {
       approved: body.approved,
-      reason,
+      ...(reason !== undefined ? { reason } : {}),
     });
     if (!settled) {
       return c.json({ error: "該当する承認リクエストが見つかりません" }, 404);
@@ -2106,6 +2665,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
 
   app.post("/api/stop", (c) => {
     activeController()?.abort();
+    memoryDistillations.get(activeThreadId())?.abort();
     return c.json({ ok: true });
   });
 
@@ -2113,6 +2673,7 @@ export function createHarnessApp(options: CreateHarnessAppOptions): {
     const id = activeThreadId();
     await stopAndAwaitRun(id);
     state.threads.resetThread(id);
+    threadCheckpoints.delete(id);
     return c.json({ ok: true });
   });
 

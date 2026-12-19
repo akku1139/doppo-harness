@@ -3,6 +3,11 @@ import { z } from "zod";
 import type { HarnessTool } from "./registry.js";
 import { createBackup, resolveSafePath, restoreBackup } from "./safety/backup.js";
 import { normalizeFsPath } from "./safety/path-utils.js";
+import { writeBlockedReason } from "./safety/sensitive-paths.js";
+import {
+  editReadGuardError,
+  searchOccurrenceRanges,
+} from "./safety/read-guard.js";
 import { checkSyntax } from "./safety/syntax-check.js";
 import {
   formatDiagnosticsBlock,
@@ -15,14 +20,15 @@ import {
 } from "./safety/search-replace.js";
 
 const EditSchema = z.object({
-  path: z.string().min(1),
-  search: z.string().min(1),
-  replace: z.string(),
+  path: z.string().trim().min(1).max(1024),
+  // Raw content strings — never trimmed; only bounded.
+  search: z.string().min(1).max(200_000),
+  replace: z.string().max(500_000),
   replace_all: z.boolean().optional(),
 });
 
 const ApplyPatchInputSchema = z.object({
-  edits: z.array(EditSchema).min(1),
+  edits: z.array(EditSchema).min(1).max(200),
 });
 
 type ApplyPatchInput = z.infer<typeof ApplyPatchInputSchema>;
@@ -34,6 +40,8 @@ interface FileState {
   hasCRLF: boolean;
   contentLf: string;
   replacements: number;
+  /** True when any hunk only matched by ignoring trailing whitespace. */
+  trimmedFallback: boolean;
 }
 
 interface PreparedWrite {
@@ -64,10 +72,11 @@ export function createApplyPatchTool(): HarnessTool<ApplyPatchInput> {
         const target = resolveSafePath(ctx.rootDir, edit.path);
         const key = normalizeFsPath(target);
 
-        if (!ctx.session.hasRead(key)) {
+        const blocked = writeBlockedReason(target, ctx.rootDir);
+        if (blocked) {
           return {
             ok: false,
-            output: `ERROR: read-before-edit required. Read ${target} with read_file first, then retry apply_patch.`,
+            output: `ERROR: ${blocked}\n(apply_patch: no files were modified)`,
           };
         }
 
@@ -90,12 +99,14 @@ export function createApplyPatchTool(): HarnessTool<ApplyPatchInput> {
             hasCRLF,
             contentLf: hasCRLF ? original.replace(/\r\n/g, "\n") : original,
             replacements: 0,
+            trimmedFallback: false,
           };
           states.set(key, state);
         }
 
         const search = edit.search.replace(/\r\n/g, "\n");
         const replace = edit.replace.replace(/\r\n/g, "\n");
+        const scan = searchOccurrenceRanges(state.contentLf, search);
         const result = applySearchReplace(
           state.contentLf,
           search,
@@ -128,6 +139,28 @@ export function createApplyPatchTool(): HarnessTool<ApplyPatchInput> {
             output: `ERROR: ${result.error} (${target})${hintText}${extra}\n(apply_patch: no files were modified)`,
           };
         }
+        // Read-before-edit: the target file, or every hunk's line range, must
+        // have been read this session (an approximate/over-truncated scan needs
+        // a full read because the affected lines are not exactly known).
+        const readGuard = editReadGuardError(
+          ctx.session,
+          target,
+          "apply_patch",
+          scan.truncated || result.trimmedFallback ? [] : scan.ranges,
+          scan.truncated
+            ? "一致箇所が多すぎて編集対象行を特定できない"
+            : result.trimmedFallback
+              ? "末尾空白を無視した近似一致のみ該当"
+              : "編集対象の行範囲が未読",
+        );
+        if (readGuard) {
+          return {
+            ok: false,
+            output: `${readGuard}\n(apply_patch: no files were modified)`,
+          };
+        }
+
+        if (result.trimmedFallback) state.trimmedFallback = true;
         state.contentLf = result.updated;
         state.replacements += result.replaced;
       }
@@ -224,7 +257,10 @@ export function createApplyPatchTool(): HarnessTool<ApplyPatchInput> {
 
       const lines = writes.map(
         (w) =>
-          `patched ${w.state.target} (${w.state.replacements} replacement(s); backup: ${w.backupPath})`,
+          `patched ${w.state.target} (${w.state.replacements} replacement(s); backup: ${w.backupPath})` +
+          (w.state.trimmedFallback
+            ? " [末尾空白を無視した近似一致で適用]"
+            : ""),
       );
       for (const state of unchanged) {
         lines.push(`unchanged ${state.target} (no diff; skipped backup/write)`);

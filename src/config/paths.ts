@@ -63,6 +63,15 @@ export function resolveRuntimePaths(
   const home = getDoppoHome(env, homeDir);
   const homeConfig = path.join(home, "harness-config.json");
 
+  // An explicitly supplied `--config` must be a real path: whitespace-only
+  // would otherwise silently fall through to $DOPPO_CONFIG / the default and
+  // leave the user convinced their config was honored.
+  if (options.configPath !== undefined && options.configPath.trim() === "") {
+    throw new Error(
+      `configPath must not be empty or whitespace-only (got ${JSON.stringify(options.configPath)}); pass a real file path or omit --config`,
+    );
+  }
+
   const explicit = (options.configPath ?? env.DOPPO_CONFIG ?? "").trim();
   let configPath: string;
   if (explicit) {
@@ -96,8 +105,10 @@ export function resolveRuntimePaths(
 
 /** Creates the per-user directories the server writes to. */
 export function ensureRuntimeDirs(paths: RuntimePaths): void {
-  fs.mkdirSync(path.dirname(paths.configPath), { recursive: true });
-  fs.mkdirSync(paths.logsDir, { recursive: true });
-  fs.mkdirSync(paths.dataDir, { recursive: true });
-  fs.mkdirSync(paths.skillsDir, { recursive: true });
+  // `mode: 0o700` keeps per-user data private on POSIX; Windows ignores the
+  // mode bit, so this is a safe no-op there.
+  fs.mkdirSync(path.dirname(paths.configPath), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(paths.logsDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(paths.dataDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(paths.skillsDir, { recursive: true, mode: 0o700 });
 }

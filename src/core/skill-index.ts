@@ -83,6 +83,9 @@ export function summarizeTrigger(description: string, max = 90): string {
 
 const MAX_SKILL_DEPTH = 4;
 
+/** Hard cap on a single SKILL.md read, matching the project-rules invariant. */
+const MAX_SKILL_MD_BYTES = 256 * 1024;
+
 function collectSkillFiles(
   dir: string,
   depth: number,
@@ -92,7 +95,13 @@ function collectSkillFiles(
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT") {
+      console.warn(
+        `[doppo] failed to scan skills directory ${dir}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
     return;
   }
   for (const entry of entries) {
@@ -131,8 +140,17 @@ export function discoverSkills(skillsRoot: string): SkillEntry[] {
   for (const filePath of files) {
     let markdown: string;
     try {
+      // Bound the read so a runaway SKILL.md cannot exhaust memory.
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile() || stat.size > MAX_SKILL_MD_BYTES) continue;
       markdown = fs.readFileSync(filePath, "utf8");
-    } catch {
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT") {
+        console.warn(
+          `[doppo] failed to read skill file ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
       continue;
     }
     const fm = parseFrontmatter(markdown);

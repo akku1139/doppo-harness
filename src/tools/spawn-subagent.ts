@@ -2,8 +2,11 @@ import { z } from "zod";
 import type { HarnessTool } from "./registry.js";
 
 const SpawnSubagentInputSchema = z.object({
-  task: z.string().min(1),
-  target_paths: z.array(z.string()).optional(),
+  task: z.string().trim().min(1).max(20_000),
+  target_paths: z
+    .array(z.string().trim().min(1).max(1024))
+    .max(50)
+    .optional(),
 });
 
 type SpawnSubagentInput = z.infer<typeof SpawnSubagentInputSchema>;
@@ -33,7 +36,12 @@ export function createSpawnSubagentTool(): HarnessTool<SpawnSubagentInput> {
             "ERROR: spawn_subagent runtime is not available in this context (only the parent agent can spawn subagents).",
         };
       }
-      return runner({ task: args.task, targetPaths: args.target_paths });
+      return runner({
+        task: args.task,
+        ...(args.target_paths !== undefined
+          ? { targetPaths: args.target_paths }
+          : {}),
+      });
     },
   };
 }

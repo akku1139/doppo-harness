@@ -1,5 +1,12 @@
 import { z } from "zod";
-import { MEMORY_MAX_CHARS, type ProjectMemoryStore } from "../core/memory-store.js";
+import {
+  MEMORY_MAX_CHARS,
+  MEMORY_TAGS,
+  formatTopicIndex,
+  type MemoryScope,
+  type MemoryTag,
+  type ProjectMemoryStore,
+} from "../core/memory-store.js";
 import type { HarnessTool, ToolContext } from "./registry.js";
 
 const NO_STORE =
@@ -9,84 +16,270 @@ function storeOf(ctx: ToolContext): ProjectMemoryStore | null {
   return ctx.memoryStore ?? null;
 }
 
-function withLineNumbers(content: string): string {
+function withLineNumbers(content: string, startLine = 1): string {
   const lines = content.replace(/\r\n/g, "\n").split("\n");
   while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
-  const width = String(lines.length).length;
+  const maxLine = startLine + lines.length - 1;
+  const width = String(maxLine).length;
   return lines
-    .map((l, i) => `${String(i + 1).padStart(width, " ")} | ${l}`)
+    .map((l, i) => `${String(startLine + i).padStart(width, " ")} | ${l}`)
     .join("\n");
 }
 
-const ReadMemoryInputSchema = z.object({}).passthrough();
+const MemoryScopeSchema = z.enum(["project", "global"]);
+const MemoryTagSchema = z.enum(
+  MEMORY_TAGS as unknown as [MemoryTag, ...MemoryTag[]],
+);
+
+// Default (strip) mode: unknown keys are dropped instead of passed through,
+// so extra model-invented fields can never reach downstream consumers.
+const ReadMemoryInputSchema = z.object({
+  scope: MemoryScopeSchema.optional(),
+  topic: z.string().trim().max(200).optional(),
+  section: z.string().trim().max(200).optional(),
+});
+
+type ReadMemoryInput = z.infer<typeof ReadMemoryInputSchema>;
 
 /**
- * Read-only, parallel-safe: returns the whole persistent project memory with
- * line numbers so section edits can cite exact ranges.
+ * Read-only, parallel-safe: returns the persistent memory (project or global,
+ * main or named topic, full text or a specific section) with line numbers.
  */
-export function createReadMemoryTool(): HarnessTool<Record<string, unknown>> {
+export function createReadMemoryTool(): HarnessTool<ReadMemoryInput> {
   return {
     name: "read_memory",
     description:
-      "現在のプロジェクトの永続メモリ（ビルド/テストコマンド・設計ルール・過去のハマりどころ・ユーザー方針）全文を行番号付きで読む。読み取り専用で並列実行安全。",
+      "永続メモリ（project=プロジェクト固有 / global=ユーザー共通方針）を行番号付きで読む。topic や section を指定すると必要部分だけ取得できる。読み取り専用で並列実行安全。",
     inputSchema: ReadMemoryInputSchema,
-    async execute(_args, ctx) {
+    async execute(args, ctx) {
       const store = storeOf(ctx);
       if (!store) return { ok: false, output: NO_STORE };
-      const content = store.read(ctx.rootDir);
+      const scope: MemoryScope = args.scope === "global" ? "global" : "project";
+      const topic = typeof args.topic === "string" ? args.topic.trim() : "";
+      const section = typeof args.section === "string" ? args.section.trim() : "";
+
+      const res = store.readScopedStrict(ctx.rootDir, {
+        scope,
+        ...(topic ? { topic } : {}),
+      });
+      if (!res.ok) return { ok: false, output: res.error };
+
+      const content = res.content;
+      const label =
+        scope === "global"
+          ? topic
+            ? `global/${topic}`
+            : "global"
+          : topic
+            ? `project/${topic}`
+            : "project";
+
       if (!content.trim()) {
+        const topics = !topic ? store.listTopics(ctx.rootDir, scope) : [];
+        const topicHint =
+          topics.length > 0
+            ? `\n\n利用可能なトピック (${scope}):\n${formatTopicIndex(topics, scope)}`
+            : "";
         return {
           ok: true,
           output:
-            "(empty) このプロジェクトにはまだ永続メモリがありません。write_memory で記録してください。",
+            `(empty) ${label} にはまだ永続メモリがありません。write_memory で記録してください。${topicHint}`,
         };
       }
+
+      if (section) {
+        const sec = store.readSection(content, section);
+        if (!sec) {
+          return {
+            ok: false,
+            output: `ERROR: section「${section}」は ${label} に見つかりません`,
+          };
+        }
+        return {
+          ok: true,
+          output: `${withLineNumbers(sec.body, sec.startLine)}\n\n(${label} · section "${section}")`,
+        };
+      }
+
       const chars = [...content].length;
+      const topics = !topic ? store.listTopics(ctx.rootDir, scope) : [];
+      const topicBlock =
+        topics.length > 0
+          ? `\n\n[topics (${scope})]\n${formatTopicIndex(topics, scope)}`
+          : "";
       return {
         ok: true,
-        output: withLineNumbers(content) + `\n\n(${chars} / ${MEMORY_MAX_CHARS} chars)`,
+        output:
+          withLineNumbers(content) +
+          `\n\n(${chars} / ${MEMORY_MAX_CHARS} chars)` +
+          topicBlock,
       };
     },
   };
 }
 
 const WriteMemoryInputSchema = z.object({
-  content: z.string().min(1, "content は必須です"),
-  /** Markdown section heading (without `##`) to append into / replace. */
-  section: z.string().optional(),
+  // Raw memory text — never trimmed; the store enforces its own char cap.
+  content: z.string().optional(),
+  /** Markdown section heading (without `##`) to append into / replace / delete. */
+  section: z.string().trim().max(200).optional(),
   mode: z.enum(["append", "replace"]).optional(),
+  /** `project` (default) for repo-specific facts, `global` for cross-project user preferences. */
+  scope: MemoryScopeSchema.optional(),
+  /** Optional topic slug (e.g. `commands`, `architecture`, `gotchas`, `decisions`). */
+  topic: z.string().trim().max(200).optional(),
+  /** Optional semantic tag prefixed to appended entries. */
+  tag: MemoryTagSchema.optional(),
+  /** When true, deletes the specified `section` (or the whole `topic` file if no `section`). */
+  delete: z.boolean().optional(),
 });
 
 type WriteMemoryInput = z.infer<typeof WriteMemoryInputSchema>;
 
+function refreshSessionMemory(
+  ctx: ToolContext,
+  store: ProjectMemoryStore,
+): void {
+  ctx.session.setProjectMemory(store.read(ctx.rootDir));
+  ctx.session.setGlobalMemory?.(store.readGlobal());
+  ctx.session.setMemoryTopics?.(
+    store.listTopics(ctx.rootDir, "project"),
+    store.listTopics(ctx.rootDir, "global"),
+  );
+}
+
 /**
- * Section append (default) or full/section replace of the project memory.
- * The MEMORY_MAX_CHARS cap is enforced by the store; oversized writes fail closed
- * with a trim request instead of silently dropping history.
+ * Section append (default), replace, or delete across project/global main &
+ * topic memory files. Oversized writes fail closed with a trim request.
  */
 export function createWriteMemoryTool(): HarnessTool<WriteMemoryInput> {
   return {
     name: "write_memory",
-    description: `プロジェクト永続メモリを更新する。content + section でセクション追記（既定）または mode:"replace" でセクション/全文置換。上限${MEMORY_MAX_CHARS}文字。セッション開始時に載るのは見出し索引のみなので、必要な詳細はここに追記し read_memory で参照する。`,
+    description: `永続メモリを更新・整理する。scope:"project"(既定) または "global"(全プロジェクト共通)、任意で topic（例: commands / gotchas / architecture）・section・tag を指定可。既定は追記（重複行を自動スキップ）、mode:"replace" で置換、delete:true でセクションまたはトピックを削除。上限${MEMORY_MAX_CHARS}文字/ファイル。`,
     inputSchema: WriteMemoryInputSchema,
     async execute(args, ctx) {
       const store = storeOf(ctx);
       if (!store) return { ok: false, output: NO_STORE };
-      const existing = store.readStrict(ctx.rootDir);
+
+      const scope: MemoryScope = args.scope === "global" ? "global" : "project";
+      const topic = typeof args.topic === "string" ? args.topic.trim() : "";
+      const section = typeof args.section === "string" ? args.section.trim() : "";
+      const targetLabel =
+        scope === "global"
+          ? topic
+            ? `global/${topic}`
+            : "global"
+          : topic
+            ? `project/${topic}`
+            : "project";
+
+      if (args.delete) {
+        if (topic && !section) {
+          const deleted = store.deleteTopic(ctx.rootDir, topic, scope);
+          if (!deleted.ok) return { ok: false, output: deleted.error };
+          refreshSessionMemory(ctx, store);
+          return { ok: true, output: `memory topic deleted (${targetLabel})` };
+        }
+        const existing = store.readScopedStrict(ctx.rootDir, {
+          scope,
+          ...(topic ? { topic } : {}),
+        });
+        if (!existing.ok) return { ok: false, output: existing.error };
+        const applied = store.deleteSection(existing.content, section);
+        if (!applied.ok) return { ok: false, output: applied.error };
+        const written = store.writeScoped(ctx.rootDir, applied.content, {
+          scope,
+          ...(topic ? { topic } : {}),
+        });
+        if (!written.ok) return { ok: false, output: written.error };
+        refreshSessionMemory(ctx, store);
+        return {
+          ok: true,
+          output: `memory section deleted (${targetLabel} @${section}, total ${[...written.content].length} / ${MEMORY_MAX_CHARS} chars)`,
+        };
+      }
+
+      const content = typeof args.content === "string" ? args.content : "";
+      if (!content.trim()) {
+        return { ok: false, output: "ERROR: content は必須です（削除時は delete:true を指定）" };
+      }
+
+      const existing = store.readScopedStrict(ctx.rootDir, {
+        scope,
+        ...(topic ? { topic } : {}),
+      });
       if (!existing.ok) return { ok: false, output: existing.error };
+
       const applied = store.applyWrite(existing.content, {
-        mode: args.mode,
-        section: args.section,
-        content: args.content,
+        ...(args.mode !== undefined ? { mode: args.mode } : {}),
+        ...(section ? { section } : {}),
+        content,
+        ...(args.tag !== undefined ? { tag: args.tag } : {}),
+        dedupe: args.mode !== "replace",
       });
       if (!applied.ok) return { ok: false, output: applied.error };
-      const written = store.write(ctx.rootDir, applied.content);
+
+      if (applied.skippedDuplicate) {
+        return {
+          ok: true,
+          output: `memory unchanged (duplicate entry skipped in ${targetLabel}${section ? ` @${section}` : ""})`,
+        };
+      }
+
+      const written = store.writeScoped(ctx.rootDir, applied.content, {
+        scope,
+        ...(topic ? { topic } : {}),
+      });
       if (!written.ok) return { ok: false, output: written.error };
-      // Keep the ephemeral tail-injection mirror fresh for the next request.
-      ctx.session.setProjectMemory(written.content);
+
+      refreshSessionMemory(ctx, store);
       return {
         ok: true,
-        output: `memory updated (${args.mode === "replace" ? "replace" : "append"}${args.section ? ` @${args.section}` : ""}, total ${[...written.content].length} / ${MEMORY_MAX_CHARS} chars)`,
+        output: `memory updated (${args.mode === "replace" ? "replace" : "append"} ${targetLabel}${section ? ` @${section}` : ""}, total ${[...written.content].length} / ${MEMORY_MAX_CHARS} chars)`,
+      };
+    },
+  };
+}
+
+const SearchMemoryInputSchema = z.object({
+  query: z.string().trim().min(1, "query は必須です").max(500),
+  scope: z.enum(["all", "project", "global"]).optional(),
+  limit: z.number().int().min(1).max(30).optional(),
+});
+
+type SearchMemoryInput = z.infer<typeof SearchMemoryInputSchema>;
+
+/**
+ * Read-only, parallel-safe: searches across project main/topic memory and
+ * global user memory without dumping entire files into context.
+ */
+export function createSearchMemoryTool(): HarnessTool<SearchMemoryInput> {
+  return {
+    name: "search_memory",
+    description:
+      "プロジェクトメモリ（全トピック含む）とグローバルメモリをキーワード横断検索し、関連スニペットと参照先を返す。全文を読む前に必要な記憶を探す用途に最適。読み取り専用で並列実行安全。",
+    inputSchema: SearchMemoryInputSchema,
+    async execute(args, ctx) {
+      const store = storeOf(ctx);
+      if (!store) return { ok: false, output: NO_STORE };
+
+      const hits = store.search(ctx.rootDir, args.query, {
+        scope: args.scope ?? "all",
+        limit: args.limit ?? 8,
+      });
+      if (hits.length === 0) {
+        return {
+          ok: true,
+          output: `(no matches) "${args.query}" に一致する永続メモリはありません。`,
+        };
+      }
+      const formatted = hits.map((h, idx) => {
+        const loc = h.topic ? `${h.scope}/${h.topic}` : h.scope;
+        return `${idx + 1}. [${loc} · ${h.section} · L${h.line}]\n${h.snippet}`;
+      });
+      return {
+        ok: true,
+        output: formatted.join("\n\n"),
       };
     },
   };

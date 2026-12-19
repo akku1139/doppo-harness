@@ -2,7 +2,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import type { HarnessTool } from "./registry.js";
-import { resolveReadPath } from "./safety/read-paths.js";
+import { resolveReadablePathWithRoot } from "./safety/read-paths.js";
+import { readBlockedReason } from "./safety/sensitive-paths.js";
 
 export const READ_IMAGE_MAX_BYTES = 4 * 1024 * 1024; // 4 MB
 
@@ -15,7 +16,7 @@ const IMAGE_MIME_BY_EXT: Record<string, string> = {
 };
 
 const ReadImageInputSchema = z.object({
-  path: z.string().min(1),
+  path: z.string().trim().min(1).max(1024),
 });
 
 type ReadImageInput = z.infer<typeof ReadImageInputSchema>;
@@ -32,11 +33,16 @@ export function createReadImageTool(): HarnessTool<ReadImageInput> {
       "ワークスペース内の画像ファイル（PNG/JPEG/WebP/GIF、4MB以下）を読み込み、マルチモーダル画像として視覚確認する。",
     inputSchema: ReadImageInputSchema,
     async execute(args, ctx) {
-      const target = resolveReadPath(
-        ctx.rootDir,
-        ctx.session.extraDirs,
+      const { absPath: target, matchedRoot } = resolveReadablePathWithRoot(
+        ctx,
         args.path,
       );
+      // Sensitive paths (`.git` internals, dotenv secrets, credentials) are
+      // refused even when they carry an image extension.
+      const blocked = readBlockedReason(target, matchedRoot);
+      if (blocked) {
+        return { ok: false, output: `ERROR: ${blocked}` };
+      }
       const ext = path.extname(target).toLowerCase();
       const mediaType = IMAGE_MIME_BY_EXT[ext];
       if (!mediaType) {

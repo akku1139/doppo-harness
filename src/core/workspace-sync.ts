@@ -57,6 +57,10 @@ function isNodeModulesName(name: string): boolean {
  * True when `target` escapes `root`, or when any path segment from `root` down
  * to `target` is a symlink/junction. Writes through such a segment could be
  * redirected outside the workspace, so callers skip them instead.
+ *
+ * Fail-closed: only a definitively missing path (`ENOENT`) counts as "no
+ * symlink". Any other I/O error (`EACCES`, `ELOOP`, ...) is reported as
+ * unsafe so the check cannot be bypassed by an I/O failure.
  */
 function hasSymlinkOnPath(root: string, target: string): boolean {
   const rootAbs = path.resolve(root);
@@ -66,8 +70,8 @@ function hasSymlinkOnPath(root: string, target: string): boolean {
   if (rel === "") {
     try {
       return fs.lstatSync(rootAbs).isSymbolicLink();
-    } catch {
-      return false;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code !== "ENOENT";
     }
   }
   let current = rootAbs;
@@ -76,9 +80,10 @@ function hasSymlinkOnPath(root: string, target: string): boolean {
     let stat: fs.Stats;
     try {
       stat = fs.lstatSync(current);
-    } catch {
-      // The segment does not exist yet, so nothing below it can either.
-      return false;
+    } catch (err) {
+      // The segment does not exist yet, so nothing below it can either;
+      // every other failure is treated as unsafe (fail closed).
+      return (err as NodeJS.ErrnoException).code !== "ENOENT";
     }
     if (stat.isSymbolicLink()) return true;
   }
@@ -250,6 +255,37 @@ export function sha256File(absPath: string): string {
   return crypto.createHash("sha256").update(fs.readFileSync(absPath)).digest("hex");
 }
 
+/** Unique sibling temp path for atomic writes/copies into `dst`'s directory. */
+function uniqueTempPath(dst: string): string {
+  const dir = path.dirname(dst);
+  const base = path.basename(dst);
+  return path.join(
+    dir,
+    `.${base}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}.tmp`,
+  );
+}
+
+/**
+ * Copies `src` to `dst` via a unique temp file in the destination directory plus
+ * `renameSync`, so an interrupted copy never leaves a partially-written file at
+ * `dst` (the previous content stays intact until the rename succeeds). The
+ * temp file is removed again when any step throws.
+ */
+function atomicCopyFileSync(src: string, dst: string): void {
+  const tmpPath = uniqueTempPath(dst);
+  try {
+    fs.copyFileSync(src, tmpPath);
+    fs.renameSync(tmpPath, dst);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // Best-effort cleanup; the temp name is unique so leftovers are inert.
+    }
+    throw err;
+  }
+}
+
 export function computeProjectId(sourceDir: string): string {
   const normalized = normalizeFsPath(sourceDir);
   const base =
@@ -266,10 +302,30 @@ export function computeProjectId(sourceDir: string): string {
   return `${base}-${hash}`;
 }
 
+export interface HashTreeCacheEntry {
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+  hash: string;
+  /** Timestamp when this entry's hash was verified. */
+  hashedAt: number;
+}
+
+export type HashTreeCache = Map<string, HashTreeCacheEntry>;
+
 export interface HashTreeOptions {
   /** Absolute paths whose subtrees are ignored (e.g. the staging root itself). */
   excludeAbsRoots?: readonly string[];
+  /**
+   * Optional per-tree stat cache. Entries are only reused when mtime/ctime/size
+   * match and the file has been stable for a short grace period, so rapid edits
+   * within the filesystem timestamp granularity are still re-hashed.
+   */
+  cache?: HashTreeCache;
 }
+
+/** Files touched more recently than this are always re-hashed (racy-clean). */
+const HASH_CACHE_MIN_AGE_MS = 250;
 
 /**
  * Hashes every included regular file under `root`, keyed by POSIX relative path.
@@ -281,11 +337,20 @@ export function hashTree(
   options: HashTreeOptions = {},
 ): Map<string, string> {
   const out = new Map<string, string>();
+  const cache = options.cache;
+  const now = Date.now();
+  const seen = cache ? new Set<string>() : null;
   const walk = (absDir: string, relDir: string): void => {
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(absDir, { withFileTypes: true });
-    } catch {
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT") {
+        console.warn(
+          `[doppo] workspace sync: failed to read directory ${absDir}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
       return;
     }
     for (const entry of entries) {
@@ -299,14 +364,60 @@ export function hashTree(
       } else if (entry.isFile()) {
         if (isExcludedName(entry.name)) continue;
         try {
-          out.set(rel, sha256File(abs));
-        } catch {
-          // unreadable file; ignore
+          let hash: string | null = null;
+          if (cache) {
+            let stat: fs.Stats;
+            try {
+              stat = fs.statSync(abs);
+            } catch {
+              continue;
+            }
+            seen?.add(rel);
+            const cached = cache.get(rel);
+            if (
+              cached &&
+              cached.size === stat.size &&
+              cached.mtimeMs === stat.mtimeMs &&
+              cached.ctimeMs === stat.ctimeMs &&
+              // Racy-clean guard: only trust the stat signature if the file was
+              // already older than the timestamp granularity when we hashed it.
+              // Freshly hashed files are re-verified once before caching.
+              cached.hashedAt - cached.mtimeMs > HASH_CACHE_MIN_AGE_MS
+            ) {
+              hash = cached.hash;
+            } else {
+              hash = sha256File(abs);
+              cache.set(rel, {
+                mtimeMs: stat.mtimeMs,
+                ctimeMs: stat.ctimeMs,
+                size: stat.size,
+                hash,
+                hashedAt: now,
+              });
+            }
+          } else {
+            hash = sha256File(abs);
+          }
+          out.set(rel, hash);
+        } catch (err) {
+          // Surface real read failures instead of treating the file as if it
+          // did not exist (which would make a later diff bogus).
+          const code = (err as NodeJS.ErrnoException | null)?.code;
+          if (code !== "ENOENT") {
+            console.warn(
+              `[doppo] workspace sync: failed to hash ${abs}: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
         }
       }
     }
   };
   walk(root, "");
+  if (cache && seen) {
+    for (const key of cache.keys()) {
+      if (!seen.has(key)) cache.delete(key);
+    }
+  }
   return out;
 }
 
@@ -336,7 +447,13 @@ export function copyTree(
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(src, { withFileTypes: true });
-  } catch {
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT") {
+      console.warn(
+        `[doppo] workspace sync: failed to read directory ${src}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
     return;
   }
   fs.mkdirSync(dst, { recursive: true });
@@ -346,11 +463,13 @@ export function copyTree(
     if (isUnderAny(srcAbs, options.excludeAbsRoots)) continue;
     if (entry.name.toLowerCase() === STAGING_MARKER.toLowerCase()) continue;
 
+    // Symlinks are skipped BEFORE the node_modules special case so a symlinked
+    // `node_modules` is never linked through (or followed) unsafely.
+    if (entry.isSymbolicLink()) continue;
     if (isNodeModulesName(entry.name)) {
       linkNodeModules(srcAbs, dstAbs);
       continue;
     }
-    if (entry.isSymbolicLink()) continue;
     if (isExcludedName(entry.name)) continue;
 
     if (entry.isDirectory()) {
@@ -358,8 +477,13 @@ export function copyTree(
     } else if (entry.isFile()) {
       try {
         fs.copyFileSync(srcAbs, dstAbs);
-      } catch {
-        // skip unreadable file
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (code !== "ENOENT") {
+          console.warn(
+            `[doppo] workspace sync: failed to copy ${srcAbs}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
       }
     }
   }
@@ -429,7 +553,8 @@ function readText(absPath: string): { text: string; binary: boolean } {
   return { text: buf.toString("utf8"), binary: false };
 }
 
-type Op = { type: " " | "-" | "+"; text: string; oldNo: number; newNo: number };
+type Op = { type: " " | "-" | "+"; text: string };
+const MAX_DIFF_LINES = 100_000;
 
 function computeOps(a: string[], b: string[], maxCells: number): Op[] | null {
   if (a.length === 0 && b.length === 0) return [];
@@ -449,23 +574,21 @@ function computeOps(a: string[], b: string[], maxCells: number): Op[] | null {
   const ops: Op[] = [];
   let i = 0;
   let j = 0;
-  let oldNo = 1;
-  let newNo = 1;
   while (i < n && j < m) {
     if (a[i] === b[j]) {
-      ops.push({ type: " ", text: a[i]!, oldNo: oldNo++, newNo: newNo++ });
+      ops.push({ type: " ", text: a[i]! });
       i++;
       j++;
     } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
-      ops.push({ type: "-", text: a[i]!, oldNo: oldNo++, newNo });
+      ops.push({ type: "-", text: a[i]! });
       i++;
     } else {
-      ops.push({ type: "+", text: b[j]!, oldNo, newNo: newNo++ });
+      ops.push({ type: "+", text: b[j]! });
       j++;
     }
   }
-  while (i < n) ops.push({ type: "-", text: a[i++]!, oldNo: oldNo++, newNo });
-  while (j < m) ops.push({ type: "+", text: b[j++]!, oldNo, newNo: newNo++ });
+  while (i < n) ops.push({ type: "-", text: a[i++]! });
+  while (j < m) ops.push({ type: "+", text: b[j++]! });
   return ops;
 }
 
@@ -485,11 +608,30 @@ export function createUnifiedDiff(
   const maxCells = options.maxCells ?? 4_000_000;
   const a = splitLines(oldText);
   const b = splitLines(newText);
-  const ops = computeOps(a, b, maxCells);
+  // Only the changed middle requires LCS. Keep enough matching lines on
+  // either side for hunk context, even when the original file is very long.
+  let prefix = 0;
+  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++;
+  let oldEnd = a.length;
+  let newEnd = b.length;
+  while (oldEnd > prefix && newEnd > prefix && a[oldEnd - 1] === b[newEnd - 1]) {
+    oldEnd--;
+    newEnd--;
+  }
+
   const header = `--- a/${filePath}\n+++ b/${filePath}`;
-  if (!ops) {
+  const middle = oldEnd - prefix + newEnd - prefix <= MAX_DIFF_LINES
+    ? computeOps(a.slice(prefix, oldEnd), b.slice(prefix, newEnd), maxCells)
+    : null;
+  if (!middle) {
     return `${header}\n@@ -1,${a.length} +1,${b.length} @@\n(diff omitted: file too large)`;
   }
+  const offset = Math.max(0, prefix - context);
+  const ops: Op[] = [
+    ...a.slice(offset, prefix).map((line): Op => ({ type: " ", text: line })),
+    ...middle,
+    ...a.slice(oldEnd, oldEnd + context).map((line): Op => ({ type: " ", text: line })),
+  ];
 
   const changedIdx = ops
     .map((op, idx) => (op.type === " " ? -1 : idx))
@@ -510,12 +652,14 @@ export function createUnifiedDiff(
   }
 
   const hunkLines: string[] = [header];
+  let oldBefore = offset;
+  let newBefore = offset;
+  let cursor = 0;
   for (const [start, end] of ranges) {
-    let oldBefore = 0;
-    let newBefore = 0;
-    for (let k = 0; k < start; k++) {
-      if (ops[k]!.type !== "+") oldBefore++;
-      if (ops[k]!.type !== "-") newBefore++;
+    while (cursor < start) {
+      const op = ops[cursor++]!;
+      if (op.type !== "+") oldBefore++;
+      if (op.type !== "-") newBefore++;
     }
     let oldCount = 0;
     let newCount = 0;
@@ -528,10 +672,10 @@ export function createUnifiedDiff(
     }
     const oldStart = oldCount === 0 ? oldBefore : oldBefore + 1;
     const newStart = newCount === 0 ? newBefore : newBefore + 1;
-    hunkLines.push(
-      `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`,
-      ...body,
-    );
+    hunkLines.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`, body.join("\n"));
+    oldBefore += oldCount;
+    newBefore += newCount;
+    cursor = end + 1;
   }
   return `${hunkLines.join("\n")}\n`;
 }
@@ -547,6 +691,8 @@ export class WorkspaceSync {
   readonly projectId: string;
   private readonly excludeAbsRoots: readonly string[];
   private baseline: Map<string, string>;
+  private sourceHashCache: HashTreeCache = new Map();
+  private stagingHashCache: HashTreeCache = new Map();
 
   constructor(options: WorkspaceSyncOptions) {
     this.sourceDir = path.resolve(options.sourceDir);
@@ -554,6 +700,59 @@ export class WorkspaceSync {
     this.excludeAbsRoots = (options.excludeAbsRoots ?? []).map((p) => path.resolve(p));
     this.baseline = options.baseline ?? new Map();
     this.projectId = path.basename(this.stagingDir);
+  }
+
+  /**
+   * Strict verification of the staging marker written by `build()`/`resync()`:
+   * it must exist as a regular file inside `stagingDir` and reference this
+   * sync's `sourceDir`. A missing, replaced, or foreign marker means the staging
+   * copy was emptied, swapped, or never initialized by us; trusting the
+   * staging->source diff in that state would report every Source file as
+   * "deleted" and `accept()` would mass-delete Source. Returns an `Error`
+   * describing the failure, or `null` when the staging copy is verified.
+   */
+  private verifyStagingMarker(): Error | null {
+    const markerPath = path.join(this.stagingDir, STAGING_MARKER);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(markerPath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code ?? "unknown";
+      return new Error(
+        `staging marker is missing (code=${code}); staging workspace is emptied, replaced, or uninitialized`,
+      );
+    }
+    if (!stat.isFile()) {
+      return new Error(
+        "staging marker is not a regular file; staging workspace is not trustworthy",
+      );
+    }
+    if (stat.size > 64 * 1024) {
+      return new Error("staging marker is implausibly large; refusing to trust it");
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(fs.readFileSync(markerPath, "utf8"));
+    } catch {
+      return new Error("staging marker is corrupt; staging workspace is not trustworthy");
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return new Error("staging marker is corrupt; staging workspace is not trustworthy");
+    }
+    const markerSource = (parsed as Record<string, unknown>).sourcePath;
+    if (typeof markerSource !== "string") {
+      return new Error("staging marker has no sourcePath; staging workspace is not trustworthy");
+    }
+    const markerResolved = path.resolve(markerSource);
+    if (
+      markerResolved !== this.sourceDir &&
+      normalizeFsPath(markerResolved) !== normalizeFsPath(this.sourceDir)
+    ) {
+      return new Error(
+        `staging marker source ${markerResolved} does not match this source directory (${this.sourceDir})`,
+      );
+    }
+    return null;
   }
 
   /**
@@ -578,8 +777,11 @@ export class WorkspaceSync {
 
     // Hash the staging copy (not Source directly) so the baseline exactly
     // matches the content the agent starts from.
-    const baseline = hashTree(stagingDir);
-    return new WorkspaceSync({ sourceDir: source, stagingDir, excludeAbsRoots, baseline });
+    const stagingHashCache: HashTreeCache = new Map();
+    const baseline = hashTree(stagingDir, { cache: stagingHashCache });
+    const sync = new WorkspaceSync({ sourceDir: source, stagingDir, excludeAbsRoots, baseline });
+    sync.stagingHashCache = stagingHashCache;
+    return sync;
   }
 
   getBaseline(): Record<string, string> {
@@ -592,9 +794,17 @@ export class WorkspaceSync {
    * diffs; accept/reject only need the change list and conflict flags.
    */
   getChanges(options: { includeDiff?: boolean } = {}): PendingChange[] {
+    // Fail closed: without a verified staging marker the staging->source diff
+    // would be garbage (typically "every Source file deleted"), so refuse to
+    // report it instead of listing bogus deletions.
+    const markerError = this.verifyStagingMarker();
+    if (markerError) throw markerError;
     const includeDiff = options.includeDiff !== false;
-    const sourceMap = hashTree(this.sourceDir, { excludeAbsRoots: this.excludeAbsRoots });
-    const stagingMap = hashTree(this.stagingDir);
+    const sourceMap = hashTree(this.sourceDir, {
+      excludeAbsRoots: this.excludeAbsRoots,
+      cache: this.sourceHashCache,
+    });
+    const stagingMap = hashTree(this.stagingDir, { cache: this.stagingHashCache });
     const all = new Set<string>([...sourceMap.keys(), ...stagingMap.keys()]);
     const changes: PendingChange[] = [];
 
@@ -674,6 +884,23 @@ export class WorkspaceSync {
         ],
       };
     }
+    // Fail closed: the staging directory exists but is not a verified copy of
+    // this Source (emptied, replaced, or uninitialized). Applying the diff now
+    // would mass-delete Source, so throw instead.
+    const markerError = this.verifyStagingMarker();
+    if (markerError) throw markerError;
+    // A marker file can survive the staging copy being emptied (or be
+    // recreated by hand), which would report EVERY baseline file as deleted.
+    // Bulk accept must refuse that mass deletion instead of wiping Source;
+    // an explicit per-file `accept(paths)` selection stays allowed.
+    if (paths === undefined) {
+      const stagingHashes = hashTree(this.stagingDir, { cache: this.stagingHashCache });
+      if (this.baseline.size >= 2 && stagingHashes.size === 0) {
+        throw new Error(
+          "Staging directory appears emptied (all baseline files missing); refusing mass deletion.",
+        );
+      }
+    }
     if (!this.sourceExists()) {
       return {
         changed,
@@ -721,6 +948,22 @@ export class WorkspaceSync {
         });
         continue;
       }
+      // TOCTOU guard: re-check the Source hash immediately before mutating so
+      // an external edit made after getChanges() (between the diff and this
+      // write) is reported as a conflict instead of silently overwritten.
+      let currentSourceHash: string | null;
+      try {
+        currentSourceHash = sha256File(srcAbs);
+      } catch {
+        currentSourceHash = null;
+      }
+      if (currentSourceHash !== (this.baseline.get(change.path) ?? null)) {
+        conflicts.push({
+          path: change.path,
+          reason: "source changed since changes were computed; refusing to overwrite",
+        });
+        continue;
+      }
       try {
         if (change.status === "deleted") {
           fs.rmSync(srcAbs, { force: true });
@@ -752,7 +995,7 @@ export class WorkspaceSync {
             safeRemoveTree(srcAbs);
           }
           fs.mkdirSync(path.dirname(srcAbs), { recursive: true });
-          fs.copyFileSync(dstAbs, srcAbs);
+          atomicCopyFileSync(dstAbs, srcAbs);
           this.baseline.set(change.path, sha256File(srcAbs));
         }
         changed.push(change.path);
@@ -831,7 +1074,7 @@ export class WorkspaceSync {
             safeRemoveTree(dstAbs);
           }
           fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
-          fs.copyFileSync(srcAbs, dstAbs);
+          atomicCopyFileSync(srcAbs, dstAbs);
           this.baseline.set(change.path, sha256File(srcAbs));
         } else {
           // Source has no file here (it may instead be a directory). Remove the
@@ -882,6 +1125,9 @@ export class WorkspaceSync {
       JSON.stringify({ sourcePath: this.sourceDir, projectId: this.projectId }, null, 2),
       "utf8",
     );
-    this.baseline = hashTree(this.stagingDir);
+    const stagingHashCache: HashTreeCache = new Map();
+    this.baseline = hashTree(this.stagingDir, { cache: stagingHashCache });
+    this.stagingHashCache = stagingHashCache;
+    this.sourceHashCache.clear();
   }
 }

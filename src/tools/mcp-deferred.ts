@@ -80,8 +80,8 @@ function formatSearchResults(tools: readonly HarnessTool[], schemas: unknown[]):
 }
 
 const searchMcpToolsInputSchema = z.object({
-  query: z.string().optional(),
-  names: z.array(z.string()).optional(),
+  query: z.string().trim().max(500).optional(),
+  names: z.array(z.string().trim().min(1).max(200)).max(50).optional(),
   limit: z.number().int().min(1).max(20).optional(),
 });
 
@@ -144,7 +144,7 @@ export function createSearchMcpToolsTool(
 }
 
 const callMcpToolInputSchema = z.object({
-  name: z.string().min(1),
+  name: z.string().trim().min(1).max(200),
   arguments: z.record(z.unknown()).default({}),
 });
 

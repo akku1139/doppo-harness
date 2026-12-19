@@ -16,8 +16,8 @@ const IGNORED_DIRS = new Set([
 ]);
 
 const FindFilesInputSchema = z.object({
-  pattern: z.string().min(1),
-  path: z.string().optional(),
+  pattern: z.string().trim().min(1).max(500),
+  path: z.string().trim().max(1024).optional(),
   limit: z.number().int().min(1).max(2000).optional(),
 });
 
@@ -125,7 +125,18 @@ export function createFindFilesTool(): HarnessTool<FindFilesInput> {
         : ctx.rootDir;
       const limit = args.limit ?? DEFAULT_LIMIT;
       const hasGlob = /[*?\[]/.test(args.pattern);
-      const matcher = hasGlob ? globToRegExp(args.pattern) : null;
+      let matcher: RegExp | null = null;
+      if (hasGlob) {
+        try {
+          matcher = globToRegExp(args.pattern);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return {
+            ok: false,
+            output: `ERROR: Invalid glob pattern "${args.pattern}": ${msg}`,
+          };
+        }
+      }
       const needle = args.pattern.toLowerCase();
       const matches: string[] = [];
 

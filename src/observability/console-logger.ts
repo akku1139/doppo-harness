@@ -68,7 +68,9 @@ function formatClock(ms: number): string {
 }
 
 function formatTokens(n: number | undefined): string {
-  return Number(n ?? 0).toLocaleString("en-US");
+  // Guard against NaN / Infinity / negative counts from malformed usage data.
+  const value = typeof n === "number" && Number.isFinite(n) ? Math.max(0, n) : 0;
+  return value.toLocaleString("en-US");
 }
 
 // Linear-time stripper for ANSI CSI/OSC escapes and C0/C1 control characters
@@ -76,9 +78,16 @@ function formatTokens(n: number | undefined): string {
 // backtracking on adversarial inputs containing many unclosed `\u001b]` prefixes.
 const CONTROL_CHARS_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g;
 
+// Unicode bidi control characters (LRE/RLE/PDF, LRI/RLI/FSI/PDI, LRM/RLM)
+// invisibly reorder terminal text, so they are stripped everywhere output is
+// rendered one line at a time.
+const BIDI_CONTROL_RE = /[\u202A-\u202E\u2066-\u2069\u200E\u200F]/g;
+
 export function stripTerminalEscapes(text: string): string {
+  const stripControls = (s: string): string =>
+    s.replace(CONTROL_CHARS_RE, "").replace(BIDI_CONTROL_RE, "");
   if (!text.includes("\u001b")) {
-    return text.replace(CONTROL_CHARS_RE, "");
+    return stripControls(text);
   }
   let out = "";
   let i = 0;
@@ -156,7 +165,7 @@ export function stripTerminalEscapes(text: string): string {
     // Drop stray ESC.
     i += 1;
   }
-  return out.replace(CONTROL_CHARS_RE, "");
+  return stripControls(out);
 }
 
 /** Collapses whitespace and caps a one-line preview for console output. */
@@ -178,7 +187,9 @@ export function summarize(text: string, max = 80): string {
 export function createConsoleReporter(
   options: ConsoleReporterOptions = {},
 ): ConsoleReporter {
-  const prefix = options.prefix ?? "doppo";
+  // The prefix becomes part of every output line: sanitize it through the
+  // same control/bidi stripper as message bodies.
+  const prefix = stripTerminalEscapes(options.prefix ?? "doppo").trim() || "doppo";
   const now = options.now ?? (() => Date.now());
   const write = options.write ?? ((line: string) => console.log(line));
 
@@ -207,8 +218,12 @@ export function createConsoleReporter(
     },
     subagentEnd(info) {
       const u = info.usage;
-      const cached = u.cachedInputTokens ?? 0;
-      const rate = u.inputTokens > 0 ? Math.round((cached / u.inputTokens) * 100) : 0;
+      const cached = Math.max(0, u.cachedInputTokens ?? 0);
+      const input = Math.max(0, u.inputTokens);
+      const rate =
+        input > 0
+          ? Math.min(100, Math.max(0, Math.round((cached / input) * 100)))
+          : 0;
       line(
         `[subagent:${info.id}] ${info.status} turns=${info.turns} in=${formatTokens(
           u.inputTokens,

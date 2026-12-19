@@ -26,12 +26,33 @@ import { createDefaultRegistry } from "../dist/tools/index.js";
 
 function parseArgs(argv) {
   const opts = { mock: false, model: undefined, out: undefined, maxSteps: 12 };
+  const VALUE_FLAGS = new Set(["--model", "--out", "--max-steps"]);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--mock") opts.mock = true;
-    else if (a === "--model" && argv[i + 1]) opts.model = argv[++i];
-    else if (a === "--out" && argv[i + 1]) opts.out = argv[++i];
-    else if (a === "--max-steps" && argv[i + 1]) opts.maxSteps = Number(argv[++i]) || 12;
+    if (a === "--mock") {
+      opts.mock = true;
+      continue;
+    }
+    if (VALUE_FLAGS.has(a)) {
+      const value = argv[i + 1];
+      if (value === undefined || value.startsWith("--")) {
+        throw new Error(`missing value for ${a}`);
+      }
+      i += 1;
+      if (a === "--model") {
+        opts.model = value;
+      } else if (a === "--out") {
+        opts.out = value;
+      } else {
+        const n = Number(value);
+        if (!Number.isInteger(n) || n < 1 || n > 100) {
+          throw new Error(`--max-steps must be an integer in 1..100 (got: ${value})`);
+        }
+        opts.maxSteps = n;
+      }
+      continue;
+    }
+    throw new Error(`unknown option: ${a}`);
   }
   return opts;
 }
@@ -404,6 +425,21 @@ async function runBenchmark() {
         usage: loopResult.usage,
         elapsedMs: Date.now() - startedAt,
       });
+    } catch (err) {
+      // One task failing (setup throw, loop crash, verify crash) records a
+      // failed result instead of aborting the whole benchmark run.
+      results.push({
+        id: task.id,
+        passed: false,
+        endReason: "error",
+        turns: 0,
+        toolCalls,
+        toolErrors,
+        circuitTrips,
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+        elapsedMs: Date.now() - startedAt,
+        error: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
@@ -434,7 +470,8 @@ async function runBenchmark() {
   console.log("| --- | :---: | ---: | ---: | ---: | ---: | ---: |");
   for (const r of results) {
     console.log(
-      `| ${r.id} | ${r.passed ? "PASS" : "FAIL"} | ${r.turns} | ${r.toolCalls} | ${r.toolErrors} | ${r.usage.totalTokens} | ${r.elapsedMs}ms |`,
+      `| ${r.id} | ${r.passed ? "PASS" : "FAIL"} | ${r.turns} | ${r.toolCalls} | ${r.toolErrors} | ${r.usage.totalTokens} | ${r.elapsedMs}ms |` +
+        (r.error ? ` — error: ${r.error}` : ""),
     );
   }
   console.log(

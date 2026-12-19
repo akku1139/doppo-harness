@@ -15,7 +15,7 @@ export const READ_URL_MAX_REDIRECTS = 5;
 const HTML_PARSE_MAX_CHARS = 512 * 1024;
 
 const ReadUrlInputSchema = z.object({
-  url: z.string().min(1),
+  url: z.string().trim().min(1).max(2_048),
   max_chars: z.number().int().min(500).max(32_000).optional(),
   timeout_ms: z.number().int().min(1_000).max(30_000).optional(),
 });
@@ -49,7 +49,12 @@ function isPrivateIpv4(ip: string): boolean {
   if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / metadata
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
   if (a === 192 && b === 0 && parts[2] === 0) return true; // 192.0.0.0/24
+  if (a === 192 && b === 0 && parts[2] === 2) return true; // 192.0.2.0/24 TEST-NET-1
+  if (a === 192 && b === 88 && parts[2] === 99) return true; // 192.88.99.0/24 (6to4 relay)
   if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmarking
+  if (a === 198 && b === 51 && parts[2] === 100) return true; // 198.51.100.0/24 TEST-NET-2
+  if (a === 203 && b === 0 && parts[2] === 113) return true; // 203.0.113.0/24 TEST-NET-3
   if (a >= 224) return true; // multicast + reserved
   return false;
 }
@@ -146,6 +151,8 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
     }
     // 100::/64 (discard-only prefix)
     if (h0 === 0x0100 && h1 === 0 && h2 === 0 && h3 === 0) return true;
+    // 2001::/32 (Teredo; embedded IPv4 in h6..h7 is IPv4 tunneling)
+    if (h0 === 0x2001 && h1 === 0x0000) return true;
     // 2001:db8::/32 (documentation)
     if (h0 === 0x2001 && h1 === 0x0db8) return true;
     // 2002::/16 (6to4 embedding an IPv4 address in h1..h2)
@@ -505,6 +512,13 @@ async function readBoundedBody(
   contentType: string,
 ): Promise<{ text: string; truncatedBytes: boolean }> {
   if (!res.body) {
+    // Non-stream fallback: never materialize a body that declares itself
+    // larger than the cap — read the Content-Length before arrayBuffer().
+    const declaredRaw = res.headers.get("content-length");
+    const declared = declaredRaw === null ? NaN : Number(declaredRaw);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return { text: "", truncatedBytes: true };
+    }
     const buf = Buffer.from(await res.arrayBuffer());
     if (buf.length > maxBytes) {
       return {

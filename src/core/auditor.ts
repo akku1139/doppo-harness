@@ -9,8 +9,11 @@ import type { LlmClient } from "./llm-client.js";
 import { Session } from "./session.js";
 import type { TurnUsage } from "./types.js";
 
-export const AUDITOR_MAX_STEPS = 8;
+export const AUDITOR_MAX_STEPS = 10;
 export const AUDITOR_SUMMARY_MAX_CHARS = 3_000;
+
+export const AUDITOR_FINAL_WRAP_UP_PROMPT =
+  "最終ターンです（ツールは使用できません）。これまでに得た実測結果のみに基づいて、根拠を簡潔にまとめ、最終行を必ず `VERDICT: PASS` または `VERDICT: FAIL` として出力してください。";
 
 export const AUDITOR_SYSTEM_PROMPT = [
   "あなたは独立した検証監査員（Verification Auditor）です。",
@@ -20,6 +23,8 @@ export const AUDITOR_SYSTEM_PROMPT = [
   "- 利用可能ツール: bash（検証コマンド実行用）、read_file / read_files / repo_overview / find_files / grep_search / list_dir。",
   "- ファイルの編集は行わないこと（検証と判定のみ）。",
   "- verification_contract にテスト・ビルド・型チェック等のコマンドが含まれる場合は、必ず bash で実行して実際の終了コードと出力を確認すること。",
+  "- ワークスペースは shadow-staging コピーであり `.git` が存在しない場合があるため、不要な `git status` / `git diff` にターンを消費しないこと。",
+  "- 必要な検証コマンドと根拠の確認が済んだら、追加の探索を行わず直ちに判定を出力すること（最終ターンはツールが無効化されます）。",
   "- すべての条件を根拠付きで確認できた場合のみ、最終行に `VERDICT: PASS` を出力する。",
   "- 1つでも未達・失敗・根拠不足がある場合は、具体的な不足点・エラー箇所・必要な修正を簡潔に箇条書きし、最終行に `VERDICT: FAIL` を出力する。",
 ].join("\n");
@@ -147,16 +152,26 @@ export async function runAuditor(
       logger: auditorLogger,
       emit: () => undefined,
       abortSignal: runtime.abortSignal,
-      consoleReporter: runtime.reporter,
-      requestBashApproval: runtime.requestBashApproval,
-      doppoHome: runtime.doppoHome,
+      ...(runtime.reporter !== undefined
+        ? { consoleReporter: runtime.reporter }
+        : {}),
+      ...(runtime.requestBashApproval !== undefined
+        ? { requestBashApproval: runtime.requestBashApproval }
+        : {}),
+      ...(runtime.doppoHome !== undefined
+        ? { doppoHome: runtime.doppoHome }
+        : {}),
+      finalTurnWrapUpPrompt: AUDITOR_FINAL_WRAP_UP_PROMPT,
     });
 
     const rawText = finalAssistantText(session);
     if (outcome.endReason !== "completed" || !rawText) {
       return {
         passed: false,
-        verdict: outcome.endReason === "error" ? "error" : "fail",
+        verdict:
+          outcome.endReason === "error" || outcome.endReason === "max_steps"
+            ? "error"
+            : "fail",
         summary: capSummary(
           rawText ||
             outcome.error ||

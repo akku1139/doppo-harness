@@ -1,16 +1,17 @@
-import type { Settings, ToolProtocol } from "../config/settings.js";
+import { DEFAULT_PROMPT, type Settings, type ToolProtocol } from "../config/settings.js";
 import type { LogWriter } from "../observability/jsonl-logger.js";
 import type { ConsoleReporter } from "../observability/console-logger.js";
 import type {
   RequestBashApprovalFn,
   SpawnSubagentFn,
+  SpawnWorkerFn,
   ToolRegistry,
 } from "../tools/registry.js";
 import { CircuitBreaker } from "./circuit-breaker.js";
 import {
   COMPACTION_SYSTEM_PROMPT,
   buildCompactionUserPrompt,
-  estimateTokens,
+  createTokenEstimator,
   pruneOldToolOutputs,
   splitMessagesForCompaction,
   type ContextManager,
@@ -38,10 +39,15 @@ import {
   ensureResumeHandoff,
   hasPriorToolWork,
   isEmptyTurn,
+  isUnfinishedTurn,
   MAX_EMPTY_TURN_RETRIES,
 } from "./turn-recovery.js";
 import { autoContinueMessage, pendingWork } from "./goal-store.js";
 import type { ProjectMemoryStore } from "./memory-store.js";
+import { distillMemoriesWithLlm } from "./memory-distiller.js";
+import { buildSystemPrompt } from "./system-prompt.js";
+import type { CheckpointStore } from "./checkpoint-store.js";
+import { calculateUsageCost } from "./cost-tracker.js";
 import type { RunAuditorFn } from "./auditor.js";
 import {
   adaptRegistryForModel,
@@ -89,6 +95,8 @@ export interface RunAgentLoopParams {
    * the agent loop importing the subagent runner (avoids an import cycle).
    */
   spawnSubagent?: SpawnSubagentFn;
+  /** Runtime used by the `spawn_worker` isolated writable worker tool. */
+  spawnWorker?: SpawnWorkerFn;
   /**
    * Per-project persistent memory backing `read_memory` / `write_memory`.
    * Optional so tests and read-only subagent loops can omit it.
@@ -109,10 +117,92 @@ export interface RunAgentLoopParams {
    * `false`.
    */
   enableModelAdaptation?: boolean;
+  /**
+   * Explicitly opt into pre-compaction automatic memory distillation when
+   * `memoryStore` is present and `settings.auto_memory` is enabled.
+   */
+  enableAutoMemory?: boolean;
   /** Interactive bash approval callback wired by the host (server/CLI). */
   requestBashApproval?: RequestBashApprovalFn;
   /** Doppo home directory used to classify writes to agent config/data as dangerous. */
   doppoHome?: string;
+  /** Drains pending mid-run steering messages (applied as role:"user" turns). */
+  popSteerMessages?: () => Array<{ text: string; images?: ImageAttachment[] }>;
+  /** Optional turn-level checkpoint store for 1-click file rollback. */
+  checkpointStore?: CheckpointStore;
+  /**
+   * Optional wrap-up prompt injected ephemerally on the final turn
+   * (`turn === maxSteps`) with `tools: {}`, mechanically preventing the model
+   * from burning its last turn on tool calls instead of emitting a final answer
+   * or verdict.
+   */
+  finalTurnWrapUpPrompt?: string;
+}
+
+export interface MicroCompactionGateInput {
+  beforeTokens: number;
+  compactionThresholdTokens: number;
+  lastTurnInputTokens: number;
+  lastTurnCachedInputTokens: number;
+  turn: number;
+  lastMicroCompactionTurn: number;
+  prunedCount: number;
+  savedChars: number;
+  savedTokensEstimate: number;
+}
+
+/**
+ * Pure cache-aware gate for micro-compaction (pruning old tool outputs in place).
+ * Rewriting early history invalidates the provider prefix cache for everything
+ * after the earliest modified message. When the prefix cache is warm (hit rate
+ * >= 50% with a meaningful cached prefix), pruning is only net-positive when
+ * approaching full compaction and saving a substantial share of the context.
+ */
+export function shouldApplyMicroCompaction(
+  input: MicroCompactionGateInput,
+): boolean {
+  if (
+    input.prunedCount <= 0 ||
+    input.savedChars <= 0 ||
+    input.savedTokensEstimate <= 0
+  ) {
+    return false;
+  }
+  // If full auto-compaction will run this turn anyway, avoid a redundant
+  // in-place prune right before it.
+  if (input.beforeTokens >= input.compactionThresholdTokens) {
+    return false;
+  }
+  const cacheHitRate =
+    input.lastTurnInputTokens > 0
+      ? Math.min(1, input.lastTurnCachedInputTokens / input.lastTurnInputTokens)
+      : 0;
+  const cacheIsWarm =
+    cacheHitRate >= 0.5 && input.lastTurnCachedInputTokens >= 4_000;
+
+  if (cacheIsWarm) {
+    const warmThreshold = Math.floor(input.compactionThresholdTokens * 0.85);
+    const cooldownOk =
+      input.lastMicroCompactionTurn === 0 ||
+      input.turn - input.lastMicroCompactionTurn >= 6;
+    const minSavings = Math.max(8_000, Math.floor(input.beforeTokens * 0.2));
+    return (
+      input.beforeTokens >= warmThreshold &&
+      cooldownOk &&
+      input.savedTokensEstimate >= minSavings
+    );
+  }
+
+  const coldThreshold = Math.floor(input.compactionThresholdTokens * 0.65);
+  const cooldownOk =
+    input.lastMicroCompactionTurn === 0 ||
+    input.turn - input.lastMicroCompactionTurn >= 3;
+  const minSavings = Math.max(2_000, Math.floor(input.beforeTokens * 0.1));
+  return (
+    input.beforeTokens >= coldThreshold &&
+    cooldownOk &&
+    input.savedTokensEstimate >= minSavings
+  );
 }
 
 /** Terminal outcome of a run, used by callers such as the subagent runner. */
@@ -147,9 +237,12 @@ const PARALLEL_SAFE_TOOLS = new Set([
   "find_files",
   "grep_search",
   "file_outline",
+  "go_to_definition",
+  "find_references",
   "list_dir",
   "repo_overview",
   "read_memory",
+  "search_memory",
   "read_skill",
   "read_process_output",
   "search_mcp_tools",
@@ -238,11 +331,12 @@ function extractFileChanges(
   }
 
   const backupMatch = output.match(/backup:\s*([^)]+)\)/);
+  const backupPath = backupMatch ? backupMatch[1]?.trim() : undefined;
   return [
     {
       path: argPath,
       action: toolName === "edit_file" ? "edited" : "written",
-      backupPath: backupMatch ? backupMatch[1]?.trim() : undefined,
+      ...(backupPath !== undefined ? { backupPath } : {}),
       timestamp,
     },
   ];
@@ -278,6 +372,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
     systemSuffix,
     onComplete,
     spawnSubagent,
+    spawnWorker,
     memoryStore,
     requestBashApproval,
     doppoHome,
@@ -289,16 +384,23 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
   // effective max_tokens never change mid-run, keeping the request stable.
   const modelProfile = getModelProfile(settings);
   const effectiveMaxTokens = resolveEffectiveMaxTokens(settings);
-  // Token/output/parse-error adaptations apply by default; only the static
-  // prompt directive is opt-in, so a run that never asks for it keeps
-  // `system === settings.system_prompt` byte-for-byte (prefix cache invariant).
-  const applyPromptDirective =
-    params.enableModelAdaptation === true &&
-    modelProfile.promptDirective.trim().length > 0 &&
-    !settings.system_prompt.includes(modelProfile.promptDirective);
-  const adaptedSystemPrompt = applyPromptDirective
-    ? `${settings.system_prompt}\n\n${modelProfile.promptDirective}`
-    : settings.system_prompt;
+  const adaptedRegistry =
+    params.enableModelAdaptation === false
+      ? registry
+      : adaptRegistryForModel(registry, modelProfile);
+  // Token/output/parse-error adaptations apply by default; dynamic XML prompt
+  // assembly & model directives are opt-in via `enableModelAdaptation === true`,
+  // so legacy runs keep `system === settings.system_prompt` byte-for-byte.
+  const adaptedSystemPrompt = buildSystemPrompt({
+    basePrompt: settings.system_prompt,
+    isDefaultPrompt:
+      params.enableModelAdaptation === true &&
+      settings.system_prompt.trim() === DEFAULT_PROMPT.trim(),
+    userAppend: settings.system_prompt_append,
+    toolNames: adaptedRegistry.list().map((t) => t.name),
+    modelProfile,
+    includeModelDirective: params.enableModelAdaptation === true,
+  });
 
   // Thinking lifecycle: every "thinking" phase must end with a thinking-end frame
   // before text/tool/terminal events, so the UI can never remain "thinking".
@@ -344,13 +446,14 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
     rootDir,
     session,
     abortSignal,
-    spawnSubagent,
-    memoryStore,
+    ...(spawnSubagent !== undefined ? { spawnSubagent } : {}),
+    ...(spawnWorker !== undefined ? { spawnWorker } : {}),
+    ...(memoryStore !== undefined ? { memoryStore } : {}),
     bashEnvAllowlist: settings.bash_env_allowlist,
     bashApprovalMode: settings.bash_approval,
-    requestBashApproval,
+    ...(requestBashApproval !== undefined ? { requestBashApproval } : {}),
     extraDirs: session.extraDirs,
-    doppoHome,
+    ...(doppoHome !== undefined ? { doppoHome } : {}),
     backgroundProcesses,
   };
 
@@ -380,6 +483,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
       ? `${baseSystem}\n\n${textDirective}`
       : baseSystem;
   let aiSdkTools = protocol === "text" ? {} : nativeTools;
+  const estimateRunTokens = createTokenEstimator();
 
   const switchToTextProtocol = (turn: number, reason: string): void => {
     protocol = "text";
@@ -396,7 +500,15 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         turn,
         reason,
       })
-      .catch(() => undefined);
+      .catch((err: unknown) => {
+        // Best-effort observability: never let a failed log write crash the
+        // run, but do not swallow it silently either.
+        console.warn(
+          `[agent-loop] failed to log protocol_fallback entry: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      });
   };
 
   let runUsage: TurnUsage = {
@@ -405,6 +517,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
     totalTokens: 0,
   };
   let lastTurnInputTokens = 0;
+  let lastTurnCachedInputTokens = 0;
   let totalTurns = 0;
   let emptyTurnRetries = 0;
   let auditorRetries = 0;
@@ -499,6 +612,24 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
     });
   };
 
+  const applySteerMessages = (): number => {
+    const pending = params.popSteerMessages?.() ?? [];
+    for (const item of pending) {
+      const msg: Extract<Msg, { role: "user" }> = {
+        role: "user",
+        content: item.text,
+        ...(item.images && item.images.length > 0 ? { images: item.images } : {}),
+      };
+      session.push(msg);
+      emit({
+        type: "steer-applied",
+        text: item.text,
+        ...(item.images && item.images.length > 0 ? { images: item.images } : {}),
+      });
+    }
+    return pending.length;
+  };
+
   try {
     await logger.write({
       type: "session_start",
@@ -531,29 +662,52 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
 
       // Micro-Compaction (old tool-output pruning) + Auto-Compaction check before building the prompt
       if (settings.auto_compaction) {
-        let estimatedTokens = estimateTokens(session.messages, fixedSystem);
+        let estimatedTokens = estimateRunTokens(session.messages, fixedSystem);
         let beforeTokens = Math.max(lastTurnInputTokens, estimatedTokens);
-        const microThreshold = Math.floor(
+        const minMicroThreshold = Math.floor(
           settings.compaction_threshold_tokens * 0.65,
         );
         if (
-          beforeTokens >= microThreshold &&
-          (lastMicroCompactionTurn === 0 || turn - lastMicroCompactionTurn >= 3)
+          beforeTokens >= minMicroThreshold &&
+          beforeTokens < settings.compaction_threshold_tokens
         ) {
           const prevEstimatedTokens = estimatedTokens;
           const pruned = pruneOldToolOutputs(session.messages);
-          if (pruned.prunedCount > 0 && pruned.savedChars > 0) {
+          const prunedEstimatedTokens =
+            pruned.prunedCount > 0 && pruned.savedChars > 0
+              ? estimateRunTokens(pruned.messages, fixedSystem)
+              : prevEstimatedTokens;
+          const savedTokensEstimate = Math.max(
+            0,
+            prevEstimatedTokens - prunedEstimatedTokens,
+          );
+          if (
+            shouldApplyMicroCompaction({
+              beforeTokens,
+              compactionThresholdTokens: settings.compaction_threshold_tokens,
+              lastTurnInputTokens,
+              lastTurnCachedInputTokens,
+              turn,
+              lastMicroCompactionTurn,
+              prunedCount: pruned.prunedCount,
+              savedChars: pruned.savedChars,
+              savedTokensEstimate,
+            })
+          ) {
             session.messages = pruned.messages;
+            // Pruned tool outputs no longer exist in history, so the
+            // deduplicator must forget them exactly like full compaction,
+            // or a later duplicate would reference a pruned output via
+            // "[Deduplicated: ... refer to previous output above]".
+            dedup.reset();
             lastMicroCompactionTurn = turn;
-            estimatedTokens = estimateTokens(session.messages, fixedSystem);
-            const savedTokensEstimate = Math.max(
-              0,
-              prevEstimatedTokens - estimatedTokens,
-            );
+            estimatedTokens = prunedEstimatedTokens;
             lastTurnInputTokens = Math.max(
               0,
               lastTurnInputTokens - savedTokensEstimate,
             );
+            // Rewriting earlier messages invalidates the provider prefix cache.
+            lastTurnCachedInputTokens = 0;
             beforeTokens = Math.max(lastTurnInputTokens, estimatedTokens);
             emit({
               type: "notice",
@@ -589,6 +743,31 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
             !withinCooldown &&
             grewEnough
           ) {
+            // Pre-Compaction Memory Flush: rescue durable learnings from the
+            // soon-to-be-compacted slice before discarding raw turns.
+            if (params.enableAutoMemory && settings.auto_memory && memoryStore) {
+              const flushed = await distillMemoriesWithLlm({
+                llmClient,
+                store: memoryStore,
+                rootDir,
+                messages: older,
+                abortSignal,
+              });
+              if (flushed.usage) {
+                runUsage = addUsage(runUsage, flushed.usage);
+                session.addUsage(flushed.usage);
+              }
+              if (flushed.savedCount > 0) {
+                session.setProjectMemory(memoryStore.read(rootDir));
+                session.setGlobalMemory(memoryStore.readGlobal());
+                session.setMemoryTopics(
+                  memoryStore.listTopics(rootDir, "project"),
+                  memoryStore.listTopics(rootDir, "global"),
+                );
+                emit({ type: "memory-update", content: session.projectMemory });
+              }
+            }
+
             const compactionPrompt = buildCompactionUserPrompt(
               older,
               session.scratchpad,
@@ -641,11 +820,12 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
               // so the "grew enough" guard counts only genuinely new messages.
               messagesAtLastCompaction = session.messages.length;
 
-              const afterEstimatedTokens = estimateTokens(
+              const afterEstimatedTokens = estimateRunTokens(
                 session.messages,
                 fixedSystem,
               );
               lastTurnInputTokens = afterEstimatedTokens;
+              lastTurnCachedInputTokens = 0;
 
               await logger.write({
                 type: "compaction",
@@ -673,7 +853,20 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         }
       }
 
+      applySteerMessages();
       const prompt = contextManager.buildPrompt(fixedSystem, session);
+      const isForcedFinalWrapUp =
+        turn === maxSteps && Boolean(params.finalTurnWrapUpPrompt);
+      const turnMessages = isForcedFinalWrapUp
+        ? [
+            ...prompt.messages,
+            {
+              role: "user" as const,
+              content: params.finalTurnWrapUpPrompt!,
+            },
+          ]
+        : prompt.messages;
+      const turnTools = isForcedFinalWrapUp ? {} : aiSdkTools;
 
       // Announce "thinking" the moment the request is sent, before any token
       // arrives, so the UI can show a spinner for providers with slow TTFT.
@@ -688,8 +881,8 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
       const turnResult = await llmClient.streamTurn(
         {
           system: prompt.system,
-          messages: prompt.messages,
-          tools: aiSdkTools,
+          messages: turnMessages,
+          tools: turnTools,
           maxTokens: effectiveMaxTokens,
           abortSignal,
         },
@@ -744,20 +937,18 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         emit({ type: "delta", text: fullText.slice(streamedText.length) });
       }
 
-      let calls: ToolCall[] = turnResult.toolCalls;
+      let calls: ToolCall[] = isForcedFinalWrapUp ? [] : turnResult.toolCalls;
       let parseErrors: string[] = [];
-      if (calls.length === 0 && fullText) {
+      if (!isForcedFinalWrapUp && calls.length === 0 && fullText) {
         if (protocol === "text") {
           const parsed = parseTextToolCallsDetailed(fullText);
           calls = parsed.calls;
           parseErrors = parsed.errors;
-        } else if (
-          containsTextToolCalls(fullText) &&
-          !session.messages.some(
-            (m) => m.role === "assistant" && m.calls.length > 0,
-          )
-        ) {
-          // `openai` was requested but the provider embedded tool calls in text.
+        } else if (containsTextToolCalls(fullText)) {
+          // `openai` was requested but the provider embedded tool calls in
+          // text. Switching is safe at any point in the session (a provider
+          // that embeds once keeps embedding); the parse below still gates the
+          // switch so a stray lookalike block never flips the protocol.
           const parsed = parseTextToolCallsDetailed(fullText);
           if (parsed.calls.length > 0 || parsed.errors.length > 0) {
             switchToTextProtocol(turn, "text-embedded tool calls detected");
@@ -770,6 +961,9 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
       const sanitizedUsage = sanitizeTurnUsage(turnResult.usage);
       runUsage = addUsage(runUsage, sanitizedUsage);
       lastTurnInputTokens = finiteNonNegativeInt(sanitizedUsage.inputTokens);
+      lastTurnCachedInputTokens = finiteNonNegativeInt(
+        sanitizedUsage.cachedInputTokens ?? 0,
+      );
       const cumulativeUsage = session.addUsage(sanitizedUsage);
       emit({
         type: "turn-status",
@@ -777,6 +971,9 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         maxSteps,
         usage: sanitizedUsage,
         totalUsage: { ...cumulativeUsage },
+        cost: calculateUsageCost(settings.model, cumulativeUsage, {
+          provider: settings.provider,
+        }),
       });
       reporter?.turnEnd?.({
         turn,
@@ -863,12 +1060,14 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
       }
 
       if (calls.length === 0) {
+        // Steer arrived while the model was streaming its would-be final answer.
+        if (turn < maxSteps && applySteerMessages() > 0) {
+          continue;
+        }
         // No tools and no clear final answer: nudge the model to continue
         // instead of silently ending a half-finished task.
-        if (
-          isEmptyTurn(fullText, 0, hasPriorToolWork(session.messages)) &&
-          emptyTurnRetries < MAX_EMPTY_TURN_RETRIES
-        ) {
+        const emptyTurn = isEmptyTurn(fullText, 0, hasPriorToolWork(session.messages));
+        if (emptyTurn && emptyTurnRetries < MAX_EMPTY_TURN_RETRIES) {
           // A nudge only helps if there is another turn to consume it.
           if (turn >= maxSteps) {
             finishMaxSteps();
@@ -900,6 +1099,14 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           // Final turn: a continuation would demand a turn we do not have. Report
           // max_steps rather than leaving an unanswered synthetic user message.
           finishMaxSteps();
+          break;
+        }
+
+        if (emptyTurn && isUnfinishedTurn(fullText)) {
+          endReason = "error";
+          endError = `モデルの応答が空振りのまま再試行上限 (${MAX_EMPTY_TURN_RETRIES} 回) に達しました。作業は未完了です。`;
+          emit({ type: "error", text: endError });
+          reporter?.error?.(endError);
           break;
         }
 
@@ -947,6 +1154,18 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
             totalUsage: { ...updatedTotal },
           });
 
+          await logger.write({
+            type: "auditor_result",
+            timestamp: new Date().toISOString(),
+            turn,
+            passed: audit.passed,
+            verdict: audit.verdict,
+            auditorTurns: audit.turns,
+            retry: auditorRetries,
+            maxRetries: maxAuditorRetries,
+            summary: audit.summary.slice(0, 2000),
+          });
+
           if (abortSignal.aborted) {
             endReason = "stopped";
             break;
@@ -963,13 +1182,18 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
 
           session.setGoalState({ status: "working" });
           emit({ type: "goal-update", goal: session.goal });
+          const auditReason = audit.summary.trim().slice(0, 800);
 
           if (auditorRetries >= maxAuditorRetries) {
+            const failMessage = auditReason
+              ? `[Auditor] FAIL: 検証リトライ上限 (${maxAuditorRetries}) に達しましたが Verification Contract 未達のため未完了で終了しました\n${auditReason}`
+              : `[Auditor] FAIL: 検証リトライ上限 (${maxAuditorRetries}) に達しましたが Verification Contract 未達のため未完了で終了しました`;
             emit({
-              type: "notice",
-              text: `[Auditor] FAIL: 検証リトライ上限 (${maxAuditorRetries}) に達しましたが Verification Contract 未達のため未完了で終了しました`,
+              type: "error",
+              text: failMessage,
             });
             endReason = "audit_failed";
+            endError = failMessage;
             break;
           }
 
@@ -977,7 +1201,9 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           if (turn >= maxSteps) {
             emit({
               type: "notice",
-              text: `[Auditor] FAIL (${auditorRetries}/${maxAuditorRetries}): 最終ターンのため再修正できず終了しました`,
+              text: auditReason
+                ? `[Auditor] FAIL (${auditorRetries}/${maxAuditorRetries}): 最終ターンのため再修正できず終了しました\n${auditReason}`
+                : `[Auditor] FAIL (${auditorRetries}/${maxAuditorRetries}): 最終ターンのため再修正できず終了しました`,
             });
             finishMaxSteps();
             break;
@@ -985,7 +1211,9 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
 
           emit({
             type: "notice",
-            text: `[Auditor] FAIL (${auditorRetries}/${maxAuditorRetries}): 検証未達のため修正を継続します`,
+            text: auditReason
+              ? `[Auditor] FAIL (${auditorRetries}/${maxAuditorRetries}): 検証未達のため修正を継続します\n${auditReason}`
+              : `[Auditor] FAIL (${auditorRetries}/${maxAuditorRetries}): 検証未達のため修正を継続します`,
           });
           session.push({
             role: "user",
@@ -1007,6 +1235,69 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
       // Tool progress counts as forward motion: reset the empty-turn budget.
       emptyTurnRetries = 0;
 
+      const extractCheckpointTargetPaths = (
+        toolName: string,
+        args: unknown,
+      ): string[] => {
+        if (!args || typeof args !== "object" || Array.isArray(args)) return [];
+        const rec = args as Record<string, unknown>;
+        if (toolName === "write_file" || toolName === "edit_file") {
+          return typeof rec.path === "string" && rec.path.trim()
+            ? [rec.path.trim()]
+            : [];
+        }
+        if (toolName === "apply_patch") {
+          const paths: string[] = [];
+          // Actual `apply_patch` schema: { edits: [{ path, search, replace, ... }] }.
+          if (Array.isArray(rec.edits)) {
+            for (const edit of rec.edits) {
+              if (
+                edit !== null &&
+                typeof edit === "object" &&
+                !Array.isArray(edit)
+              ) {
+                const editPath = (edit as Record<string, unknown>).path;
+                if (typeof editPath === "string" && editPath.trim()) {
+                  paths.push(editPath.trim());
+                }
+              }
+            }
+          }
+          // Unified-diff style payloads ({ patch } / { input }), kept for
+          // compatibility in case a provider ever sends them.
+          const patchText =
+            typeof rec.patch === "string"
+              ? rec.patch
+              : typeof rec.input === "string"
+                ? rec.input
+                : "";
+          if (patchText) {
+            for (const line of patchText.split(/\r?\n/)) {
+              const m = /^\*\*\*\s+(?:(?:Update|Add|Delete)\s+File|Move to):\s*(.+)$/.exec(
+                line.trim(),
+              );
+              if (m && m[1]?.trim()) {
+                paths.push(m[1].trim());
+              }
+            }
+          }
+          // One snapshot per unique path, edits may repeat the same file.
+          return [...new Set(paths)];
+        }
+        return [];
+      };
+
+      const turnCheckpointId = params.checkpointStore
+        ? params.checkpointStore.beginTurn(
+            turn,
+            `Turn ${turn}: ${calls
+              .map((c) => c.name)
+              .filter((v, idx, arr) => arr.indexOf(v) === idx)
+              .slice(0, 3)
+              .join(", ")}`,
+          )
+        : null;
+
       let trippedBreaker = false;
 
       type ToolOutcome = {
@@ -1026,6 +1317,18 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
       ): Promise<ToolOutcome> => {
         const toolStart = Date.now();
         const dup = dedup.findDuplicate(call.name, parsedArgs, turn);
+        if (!dup.duplicate && turnCheckpointId && params.checkpointStore) {
+          for (const targetPath of extractCheckpointTargetPaths(
+            call.name,
+            parsedArgs,
+          )) {
+            params.checkpointStore.snapshotFileIfNeeded(
+              turnCheckpointId,
+              rootDir,
+              targetPath,
+            );
+          }
+        }
         const rawResult = dup.duplicate
           ? { ok: true, output: duplicateResultMarker(call.name, dup.turn) }
           : await effectiveRegistry.execute(call.name, parsedArgs, toolCtx);
@@ -1046,8 +1349,8 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           ok: rawResult.ok,
           output: rawResult.output,
           durationMs: Date.now() - toolStart,
-          usage: rawResult.usage,
-          images: rawResult.images,
+          ...(rawResult.usage !== undefined ? { usage: rawResult.usage } : {}),
+          ...(rawResult.images !== undefined ? { images: rawResult.images } : {}),
         };
       };
 
@@ -1071,6 +1374,9 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
             maxSteps,
             usage,
             totalUsage: { ...updatedTotal },
+            cost: calculateUsageCost(settings.model, updatedTotal, {
+              provider: settings.provider,
+            }),
           });
         }
 
@@ -1123,7 +1429,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
           durationMs,
           outputChars: output.length,
           truncated: truncated.truncated,
-          error: ok ? undefined : truncated.text,
+          ...(ok ? {} : { error: truncated.text }),
         });
 
         if (protocol === "text") {
@@ -1183,6 +1489,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
       };
 
       let i = 0;
+      try {
       while (i < calls.length && !trippedBreaker) {
         if (checkAbort()) break;
 
@@ -1251,8 +1558,19 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
             );
           }
 
+          const readsInFlight = new Map<string, Promise<ToolOutcome>>();
           const outcomes = await Promise.all(
-            batch.map((item) => executeCall(item.call, item.parsedArgs)),
+            batch.map(({ call, parsedArgs }) => {
+              const key = dedup.keyForRead(call.name, parsedArgs);
+              if (key === null) return executeCall(call, parsedArgs);
+              // Let the preceding read record success before checking for a duplicate.
+              const earlier = readsInFlight.get(key);
+              const pending = earlier
+                ? earlier.then(() => executeCall(call, parsedArgs))
+                : executeCall(call, parsedArgs);
+              readsInFlight.set(key, pending);
+              return pending;
+            }),
           );
 
           for (const outcome of outcomes) {
@@ -1286,6 +1604,14 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         }
         if (checkAbort()) break;
         i += 1;
+      }
+      } finally {
+        if (turnCheckpointId && params.checkpointStore) {
+          const finalized = params.checkpointStore.finalizeTurn(turnCheckpointId);
+          if (finalized) {
+            emit({ type: "checkpoint-created", checkpoint: finalized });
+          }
+        }
       }
 
       // All calls in this turn have resolved: leave the tool-running phase so
@@ -1357,8 +1683,19 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
     if (onComplete) {
       try {
         await onComplete({ endReason });
-      } catch {
-        // auto-apply failures must never break the run's terminal frames
+      } catch (err) {
+        // Auto-apply failures must never break the run's terminal frames, but
+        // they must never be silently swallowed either: surface the failure on
+        // the event stream and the result. The session_end entry written right
+        // below persists it best-effort via `endError`.
+        const message = err instanceof Error ? err.message : String(err);
+        const annotated = `[onComplete] ${message}`;
+        if (endError === undefined) {
+          endError = annotated;
+        }
+        emit({ type: "error", text: annotated });
+        reporter?.error?.(annotated);
+        console.warn(`[agent-loop] onComplete failed: ${message}`);
       }
     }
 
@@ -1369,7 +1706,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
         reason: endReason,
         totalTurns,
         totalUsage: runUsage,
-        error: endError,
+        ...(endError !== undefined ? { error: endError } : {}),
       });
     } finally {
       // Emit a definitive idle status as the last status frame so a client that
@@ -1385,6 +1722,6 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<AgentLoo
     endReason,
     totalTurns,
     usage: runUsage,
-    error: endError,
+    ...(endError !== undefined ? { error: endError } : {}),
   };
 }

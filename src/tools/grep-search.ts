@@ -4,10 +4,65 @@ import { z } from "zod";
 import type { HarnessTool } from "./registry.js";
 import { resolveReadPath } from "./safety/read-paths.js";
 import { isWithinRoot } from "./safety/path-utils.js";
+import { readBlockedReason } from "./safety/sensitive-paths.js";
 
 const DEFAULT_LIMIT = 50;
 const MAX_FILE_BYTES = 1_000_000;
 const MAX_LINE_CHARS = 300;
+const MAX_PATTERN_CHARS = 500;
+const MAX_SEARCH_MS = 5_000;
+/**
+ * Lines longer than this are sliced before being tested by the user pattern,
+ * so a single giant line (e.g. a bundled/minified artifact) cannot hang the
+ * event loop inside `RegExp.prototype.test`.
+ */
+const MAX_REGEX_LINE_CHARS = 16_384;
+
+/**
+ * Rejects patterns that backtrack catastrophically and would otherwise hang
+ * the single-threaded agent while running synchronously:
+ * - nested/repeated quantifiers (`(a+)+`, `(a*)*`, `(.*){2,}`)
+ * - alternation under an outer quantifier whose branches can overlap or
+ *   repeat (`(a|a)+`, `(a|aa)+`, `(\w|\d)+`, `(x|y){2,}`)
+ * - backreferences with a quantifier (`(a|b)\1+`)
+ * - excessive quantifier count or overly deep nesting
+ */
+function looksCatastrophic(pattern: string): boolean {
+  if (/\((?:\\.|[^()\\])*[*+][^()]*\)\s*(?:[*+]|\{\d+(?:,\d*)?\})/.test(pattern)) {
+    return true;
+  }
+  if (/\([^()]*\)\s*\{\d+(?:,\d*)?\}\s*(?:[*+]|\{\d)/.test(pattern)) return true;
+  // Alternation whose branches can overlap or repeat under an outer
+  // unbounded (or lower-bounded `{n,}`) quantifier.
+  if (
+    /\((?:\\.|[^()\\])*\|(?:\\.|[^()\\])*\)\s*(?:[*+]|\{\d+,})/.test(pattern)
+  ) {
+    return true;
+  }
+  // A backreference under a quantifier is the classic exponential vector.
+  if (/\\[1-9]\d*\s*(?:[*+]|\{\d+(?:,\d*)?\})/.test(pattern)) return true;
+  // Excessive quantifier density is a common obfuscated-ReDoS shape.
+  let quantifiers = 0;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === "\\" && i + 1 < pattern.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === "*" || ch === "+" || ch === "{") {
+      quantifiers += 1;
+      if (quantifiers > 40) return true;
+    }
+  }
+  // Overly deep nesting is a common sign of exponential backtracking.
+  let depth = 0;
+  for (const ch of pattern) {
+    if (ch === "(") depth += 1;
+    if (ch === ")") depth -= 1;
+    if (depth > 25) return true;
+  }
+  return false;
+}
 
 const IGNORED_DIRS = new Set([
   "node_modules",
@@ -18,8 +73,8 @@ const IGNORED_DIRS = new Set([
 ]);
 
 const GrepSearchInputSchema = z.object({
-  pattern: z.string().min(1),
-  path: z.string().optional(),
+  pattern: z.string().min(1).max(MAX_PATTERN_CHARS),
+  path: z.string().trim().max(1024).optional(),
   limit: z.number().int().min(1).max(1000).optional(),
 });
 
@@ -65,6 +120,19 @@ export function createGrepSearchTool(): HarnessTool<GrepSearchInput> {
       "正規表現でファイル内容を検索し「ファイル:行: 内容」を返す。node_modules/.git/dist は除外、行は300文字で省略。",
     inputSchema: GrepSearchInputSchema,
     async execute(args, ctx) {
+      if (args.pattern.length > MAX_PATTERN_CHARS) {
+        return {
+          ok: false,
+          output: `ERROR: pattern が長すぎます (${args.pattern.length} > ${MAX_PATTERN_CHARS} 文字)。検索語を短くしてください。`,
+        };
+      }
+      if (looksCatastrophic(args.pattern)) {
+        return {
+          ok: false,
+          output:
+            "ERROR: 破壊的バックトラックを起こす可能性のある正規表現です（入れ子の量指定子 (a+)+ など）。単純なパターンに書き換えるか、複数回の検索に分けてください。",
+        };
+      }
       let regex: RegExp;
       try {
         regex = new RegExp(args.pattern);
@@ -72,6 +140,10 @@ export function createGrepSearchTool(): HarnessTool<GrepSearchInput> {
         const msg = err instanceof Error ? err.message : String(err);
         return { ok: false, output: `ERROR: invalid regex: ${msg}` };
       }
+
+      let timedOut = false;
+      const deadline = Date.now() + MAX_SEARCH_MS;
+      const timeUp = (): boolean => Date.now() > deadline;
 
       const baseDir = args.path
         ? resolveReadPath(ctx.rootDir, ctx.session.extraDirs, args.path)
@@ -95,7 +167,18 @@ export function createGrepSearchTool(): HarnessTool<GrepSearchInput> {
           : baseDir;
 
       const processFile = async (abs: string): Promise<void> => {
-        if (truncated || ctx.abortSignal.aborted) return;
+        if (truncated || ctx.abortSignal.aborted || timeUp()) {
+          if (timeUp()) timedOut = true;
+          return;
+        }
+        // Never surface secrets (`.env*`) or internal/hidden git state. The
+        // check runs against the root that actually contains the file, so
+        // sensitive files inside `/add-dir` directories are blocked too.
+        const governingRoot = isWithinRoot(ctx.rootDir, abs)
+          ? ctx.rootDir
+          : (ctx.session.extraDirs ?? []).find((dir) => isWithinRoot(dir, abs)) ??
+            ctx.rootDir;
+        if (readBlockedReason(abs, governingRoot)) return;
         let stat;
         try {
           stat = await fs.stat(abs);
@@ -120,8 +203,23 @@ export function createGrepSearchTool(): HarnessTool<GrepSearchInput> {
           .join("/");
         const lines = content.split(/\r?\n/);
         for (let i = 0; i < lines.length; i++) {
+          if ((i & 63) === 0) {
+            // Check abort + time budget inside the file loop too: a single large
+            // file must not lock the event loop past the deadline.
+            if (ctx.abortSignal.aborted) return;
+            if (timeUp()) {
+              timedOut = true;
+              return;
+            }
+          }
           const line = lines[i]!;
-          if (regex.test(line)) {
+          // Giant lines (bundled/minified artifacts) are sliced before the
+          // user pattern runs so one line cannot stall the event loop.
+          const testable =
+            line.length > MAX_REGEX_LINE_CHARS
+              ? line.slice(0, MAX_REGEX_LINE_CHARS)
+              : line;
+          if (regex.test(testable)) {
             if (results.length >= limit) {
               truncated = true;
               return;
@@ -138,7 +236,7 @@ export function createGrepSearchTool(): HarnessTool<GrepSearchInput> {
         }
       };
 
-      const isStopped = () => truncated || ctx.abortSignal.aborted;
+      const isStopped = () => truncated || ctx.abortSignal.aborted || timeUp();
       if (isFile) {
         // A single file path: search it directly instead of letting readdir
         // fail with ENOTDIR and silently return "(no matches)".
@@ -147,14 +245,19 @@ export function createGrepSearchTool(): HarnessTool<GrepSearchInput> {
         await walkFiles(baseDir, processFile, isStopped);
       }
 
+      const timeoutNote = timedOut
+        ? `…(検索時間が上限 ${MAX_SEARCH_MS}ms を超えたため中断しました。path で対象を絞るか、パターンを単純化してください)`
+        : "";
+
       if (results.length === 0) {
-        return { ok: true, output: "(no matches)" };
+        return { ok: true, output: timeoutNote || "(no matches)" };
       }
 
       const lines = [...results];
       if (truncated) {
         lines.push(`…(truncated at ${limit} matches)`);
       }
+      if (timeoutNote) lines.push(timeoutNote);
       return { ok: true, output: lines.join("\n") };
     },
   };

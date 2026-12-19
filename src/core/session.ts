@@ -4,6 +4,7 @@ import {
   type ActiveSkill,
   type CircuitState,
   type FileChangeRecord,
+  type ImageAttachment,
   type Msg,
   type RuntimeContext,
   type SessionState,
@@ -21,6 +22,7 @@ import {
 export interface RenderedMessage {
   role: string;
   content?: string;
+  images?: ImageAttachment[];
   calls?: Array<{ name: string; args: string }>;
   name?: string;
   output?: string;
@@ -83,6 +85,14 @@ export class Session implements SessionState {
   goal: GoalState = defaultGoalState();
   /** Ephemeral mirror of the project memory body (never persisted here). */
   projectMemory = "";
+  /** Ephemeral mirror of the global (cross-project) user memory body. */
+  globalMemory = "";
+  /** Ephemeral index of project memory topic files. */
+  projectMemoryTopics: { topic: string; chars: number; lines: number; updatedAt: string }[] = [];
+  /** Ephemeral index of global memory topic files. */
+  globalMemoryTopics: { topic: string; chars: number; lines: number; updatedAt: string }[] = [];
+  /** Ephemeral mirror of discovered repository-local rules (AGENTS.md / CLAUDE.md etc.). */
+  projectRules = "";
   /** Extra read-only reference directories (/add-dir), persisted per thread. */
   extraDirs: string[] = [];
   /** Skill applied to this thread (/skills), persisted per thread. */
@@ -92,19 +102,52 @@ export class Session implements SessionState {
   lastTurn = 0;
   maxSteps = 60;
   circuitState: CircuitState = { ...DEFAULT_CIRCUIT_STATE };
-  /** Normalized absolute paths the agent has read this session (read-before-edit). */
+  /** Normalized absolute paths the agent has read in full this session (read-before-edit). */
   readonly readTracker = new Set<string>();
+  /** 1-based inclusive line ranges read from files that were only read partially. */
+  private readonly partialReads = new Map<string, Array<[number, number]>>();
 
   push(msg: Msg): void {
     this.messages.push(msg);
   }
 
+  /** Marks the whole file as read (full read). */
   markRead(absPath: string): void {
     this.readTracker.add(absPath);
+    this.partialReads.delete(absPath);
+  }
+
+  /**
+   * Marks only the [startLine, endLine] (1-based, inclusive) slice of the file
+   * as read. `hasRead` stays false, so whole-file operations still require a
+   * full read; range edits use `hasReadRange`.
+   */
+  markPartialRead(
+    absPath: string,
+    startLine: number,
+    endLine: number,
+  ): void {
+    if (endLine < startLine) return;
+    const ranges = this.partialReads.get(absPath) ?? [];
+    ranges.push([startLine, endLine]);
+    this.partialReads.set(absPath, ranges);
   }
 
   hasRead(absPath: string): boolean {
     return this.readTracker.has(absPath);
+  }
+
+  /**
+   * True when the file was read in full, or every line in
+   * [startLine, endLine] (1-based, inclusive) falls inside a read range.
+   */
+  hasReadRange(absPath: string, startLine: number, endLine: number): boolean {
+    if (this.readTracker.has(absPath)) return true;
+    const ranges = this.partialReads.get(absPath);
+    if (!ranges) return false;
+    const start = Math.min(startLine, endLine);
+    const end = Math.max(startLine, endLine);
+    return ranges.some(([from, to]) => from <= start && to >= end);
   }
 
   setScratchpad(content: string): void {
@@ -118,6 +161,22 @@ export class Session implements SessionState {
 
   setProjectMemory(content: string): void {
     this.projectMemory = typeof content === "string" ? content : "";
+  }
+
+  setGlobalMemory(content: string): void {
+    this.globalMemory = typeof content === "string" ? content : "";
+  }
+
+  setMemoryTopics(
+    projectTopics: readonly { topic: string; chars: number; lines: number; updatedAt: string }[],
+    globalTopics: readonly { topic: string; chars: number; lines: number; updatedAt: string }[] = [],
+  ): void {
+    this.projectMemoryTopics = projectTopics.map((t) => ({ ...t }));
+    this.globalMemoryTopics = globalTopics.map((t) => ({ ...t }));
+  }
+
+  setProjectRules(content: string): void {
+    this.projectRules = typeof content === "string" ? content : "";
   }
 
   /** Registers / replaces the extra read-only directories (/add-dir). */
@@ -143,6 +202,10 @@ export class Session implements SessionState {
     this.lastTurn = 0;
     this.circuitState = { ...DEFAULT_CIRCUIT_STATE };
     this.readTracker.clear();
+    // Partial-read authorization is conversation-scoped: without this, a
+    // stale range map would keep authorizing edits for files never read in
+    // the fresh conversation.
+    this.partialReads.clear();
   }
 
   /** Deep copy for /fork: a genuinely independent thread state. */
@@ -158,6 +221,10 @@ export class Session implements SessionState {
       progress: { ...this.goal.progress },
     });
     next.projectMemory = this.projectMemory;
+    next.globalMemory = this.globalMemory;
+    next.projectMemoryTopics = this.projectMemoryTopics.map((t) => ({ ...t }));
+    next.globalMemoryTopics = this.globalMemoryTopics.map((t) => ({ ...t }));
+    next.projectRules = this.projectRules;
     next.extraDirs = [...this.extraDirs];
     next.activeSkill = this.activeSkill ? { ...this.activeSkill } : null;
     next.fileChanges = this.fileChanges.map((f) => ({ ...f }));
@@ -168,6 +235,14 @@ export class Session implements SessionState {
     // Preserve read-before-edit knowledge so a fork may edit already-read files.
     for (const absPath of this.readTracker) {
       next.readTracker.add(absPath);
+    }
+    // Deep-copy partial-read ranges so a forked session preserves the exact
+    // partial-read authorization state (fresh arrays, never shared mutations).
+    for (const [absPath, ranges] of this.partialReads) {
+      next.partialReads.set(
+        absPath,
+        ranges.map(([from, to]) => [from, to] as [number, number]),
+      );
     }
     return next;
   }
@@ -248,6 +323,10 @@ export class Session implements SessionState {
     this.runtime = {};
     this.goal = defaultGoalState();
     this.projectMemory = "";
+    this.globalMemory = "";
+    this.projectMemoryTopics = [];
+    this.globalMemoryTopics = [];
+    this.projectRules = "";
     this.extraDirs = [];
     this.activeSkill = null;
     this.fileChanges = [];
@@ -255,6 +334,7 @@ export class Session implements SessionState {
     this.lastTurn = 0;
     this.circuitState = { ...DEFAULT_CIRCUIT_STATE };
     this.readTracker.clear();
+    this.partialReads.clear();
   }
 
   getInspectorSnapshot(fallbackMaxSteps: number): InspectorSnapshot {
@@ -282,7 +362,11 @@ export class Session implements SessionState {
         case "system":
           return { role: "system", content: m.content };
         case "user":
-          return { role: "user", content: m.content };
+          return {
+            role: "user",
+            content: m.content,
+            ...(m.images && m.images.length > 0 ? { images: m.images } : {}),
+          };
         case "assistant":
           return {
             role: "assistant",

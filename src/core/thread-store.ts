@@ -147,10 +147,25 @@ function finiteNonNegative(value: unknown): number | null {
     : null;
 }
 
+/** Only these image MIME types may be restored into a session. */
+const SAFE_IMAGE_MEDIA_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+]);
+/** Hard cap on restored images per message. */
+const MAX_IMAGES_PER_MESSAGE = 8;
+/** Hard cap on base64 payload chars per image (~6 MB). */
+const MAX_IMAGE_BASE64_CHARS = 6 * 1024 * 1024;
+/** Basic base64 alphabet (padding only at the end). */
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
+
 function sanitizeImages(raw: unknown): ImageAttachment[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const out: ImageAttachment[] = [];
   for (const item of raw) {
+    if (out.length >= MAX_IMAGES_PER_MESSAGE) break;
     if (
       !isRecord(item) ||
       typeof item.mediaType !== "string" ||
@@ -160,9 +175,21 @@ function sanitizeImages(raw: unknown): ImageAttachment[] | undefined {
     ) {
       continue;
     }
+    const mediaType = item.mediaType.trim().toLowerCase();
+    if (!SAFE_IMAGE_MEDIA_TYPES.has(mediaType)) continue;
+    // Accept MIME-folded whitespace inside the payload but validate the
+    // remaining characters so nothing but base64 ever reaches the renderer.
+    const base64 = item.base64.replace(/\s+/g, "");
+    if (
+      base64.length === 0 ||
+      base64.length > MAX_IMAGE_BASE64_CHARS ||
+      !BASE64_PATTERN.test(base64)
+    ) {
+      continue;
+    }
     const img: ImageAttachment = {
-      mediaType: item.mediaType,
-      base64: item.base64,
+      mediaType,
+      base64,
     };
     if (typeof item.label === "string" && item.label) {
       img.label = item.label;
@@ -394,8 +421,13 @@ export class ThreadStore {
   private quarantineCorruptFile(): void {
     try {
       fs.renameSync(this.storePath, `${this.storePath}.corrupt.${Date.now()}`);
-    } catch {
-      // ignore: keep going and let the fresh store overwrite it
+    } catch (err) {
+      // Surface the failure: the fresh store is about to overwrite the file,
+      // and the user should know the original could not be preserved.
+      console.error(
+        "[doppo] Failed to quarantine corrupt thread store:",
+        err instanceof Error ? err.message : String(err),
+      );
     }
   }
 
@@ -432,7 +464,7 @@ export class ThreadStore {
         `.${path.basename(this.storePath)}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}.tmp`,
       );
       try {
-        fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), "utf8");
+        fs.writeFileSync(tmpPath, JSON.stringify(payload), "utf8");
         fs.renameSync(tmpPath, this.storePath);
       } catch (e) {
         try {
@@ -442,8 +474,10 @@ export class ThreadStore {
         }
         throw e;
       }
-    } catch {
-      // ignore persistence errors so runtime never crashes
+    } catch (err) {
+      // Persistence must never crash the runtime, but a silent empty catch
+      // hid real write/rename failures; log them so data-loss is diagnosable.
+      console.error("[doppo] Failed to persist threads:", err);
     }
   }
 
@@ -535,14 +569,25 @@ export class ThreadStore {
     return true;
   }
 
-  recordUserMessage(text: string): ThreadEntry {
+  recordUserMessage(
+    text: string,
+    images?: ImageAttachment[],
+    localReply?: string,
+  ): ThreadEntry {
     const active = this.getActiveThread();
     // Auto-title whenever the thread still holds the default title (e.g. first
     // message, or after a greeting-only first turn that yielded the default).
     if (active.title === DEFAULT_THREAD_TITLE) {
       active.title = generateThreadTitle(text);
     }
-    active.session.push({ role: "user", content: text });
+    active.session.push({
+      role: "user",
+      content: text,
+      ...(images && images.length > 0 ? { images } : {}),
+    });
+    if (localReply !== undefined) {
+      active.session.push({ role: "assistant", content: localReply, calls: [] });
+    }
     active.updatedAt = new Date().toISOString();
     this.save();
     return active;

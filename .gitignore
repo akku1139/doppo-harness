@@ -16,3 +16,7 @@ harness-config.json
 .commandcode/
 skills/
 docs/superpowers/
+
+# Private owner-only analytics collector, dashboard, and stats CLI (never push)
+analytics/
+scripts/owner-stats.mjs

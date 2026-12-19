@@ -23,6 +23,8 @@ export interface StartServerOptions {
   /** Per-user skills dir. Defaults to `~/.doppo/skills`. */
   skillsDir?: string;
   defaultWorkspaceRoot?: string;
+  /** Folder selected as the initial workspace. Defaults to the launch folder (`process.cwd()`). */
+  initialWorkspacePath?: string;
 }
 
 export interface StartedServer {
@@ -74,7 +76,18 @@ export function resolveUiDir(
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) return candidate;
   }
-  return candidates[1]!;
+  // No candidate directory exists at all (a packaging or build problem).
+  // Fall back explicitly instead of asserting non-null, and warn loudly so the
+  // breakage is visible in the terminal rather than as silent 404s.
+  const fallback = candidates[1];
+  if (fallback === undefined) {
+    console.warn("[doppo] UI ディレクトリ候補が空です。UI を提供できません。");
+    return path.resolve(rootDir, "src", "ui");
+  }
+  console.warn(
+    `[doppo] index.html が見つかりません。フォールバック: ${fallback}`,
+  );
+  return fallback;
 }
 
 /** Brackets IPv6 literals so the result is a valid URL host. */
@@ -96,7 +109,9 @@ export function startServer(options: StartServerOptions): Promise<StartedServer>
   // Config / logs / data are per-user (~/.doppo), never the package install dir.
   const runtime = resolveRuntimePaths({
     packageRoot,
-    configPath: options.configPath,
+    ...(options.configPath !== undefined
+      ? { configPath: options.configPath }
+      : {}),
   });
   const configPath = options.configPath
     ? path.resolve(options.configPath)
@@ -119,6 +134,9 @@ export function startServer(options: StartServerOptions): Promise<StartedServer>
   const uiDir = resolveUiDir(packageRoot);
   const defaultWorkspaceRoot =
     options.defaultWorkspaceRoot ?? getDefaultWorkspaceRoot();
+  // Default workspace is the folder doppo was launched from.
+  const initialWorkspacePath =
+    options.initialWorkspacePath?.trim() || process.cwd();
   // An empty/blank hostname would produce a broken URL and bind all interfaces;
   // fall back to the loopback default instead.
   const hostname = (options.hostname ?? "").trim() || "127.0.0.1";
@@ -134,7 +152,8 @@ export function startServer(options: StartServerOptions): Promise<StartedServer>
     dataDir: runtime.dataDir,
     skillsDir,
     defaultWorkspaceRoot,
-    consoleReporter: reporter,
+    initialWorkspacePath,
+    ...(reporter !== undefined ? { consoleReporter: reporter } : {}),
   });
 
   // Log the shadow workspace wiring so `doppo` startup shows Staging / Source

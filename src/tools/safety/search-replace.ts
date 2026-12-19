@@ -5,7 +5,13 @@
  */
 
 export type SearchReplaceResult =
-  | { ok: true; updated: string; replaced: number }
+  | {
+      ok: true;
+      updated: string;
+      replaced: number;
+      /** True when the match only succeeded by ignoring trailing whitespace. */
+      trimmedFallback?: boolean;
+    }
   | { ok: false; error: string; hints: string[] };
 
 export function countOccurrences(haystack: string, needle: string): number {
@@ -155,12 +161,32 @@ function formatLineNumberedSnippet(
 }
 
 /**
+ * Work bounds for `findNearestMatchSnippet` so a failed edit against a huge
+ * file never stalls the event loop inside this best-effort hint builder.
+ */
+const SNIPPET_MAX_CONTENT_LINES = 4_000;
+const SNIPPET_MAX_NEEDLE_LINES = 40;
+const SNIPPET_MAX_LINE_CHARS = 400;
+
+/** Truncates a line for comparison so per-line work stays O(400). */
+function snippetLine(line: string): string {
+  return line.length > SNIPPET_MAX_LINE_CHARS
+    ? line.slice(0, SNIPPET_MAX_LINE_CHARS)
+    : line;
+}
+
+/**
  * When an exact search fails, finds the most similar region of the real file and
  * returns a line-numbered snippet the model can copy verbatim.
  *
  * Strategy: (1) whitespace/indent-only matches are reported immediately with a
  * hint, (2) otherwise a sliding window is scored by line bigram similarity
  * (>= 0.4) or by inclusion of the most characteristic line.
+ *
+ * Bounded: at most the first `SNIPPET_MAX_CONTENT_LINES` content lines are
+ * inspected, at most `SNIPPET_MAX_NEEDLE_LINES` needle lines participate, and
+ * every compared line is capped at `SNIPPET_MAX_LINE_CHARS` characters. Line
+ * numbers in the returned snippet always refer to the real file.
  */
 export function findNearestMatchSnippet(
   content: string,
@@ -172,11 +198,17 @@ export function findNearestMatchSnippet(
 
   if (!needle.trim()) return null;
   const normalizedContent = content.replace(/\r\n/g, "\n");
-  const contentLines = normalizedContent.split("\n");
   if (normalizedContent.trim().length === 0) return null;
+  const contentLines = normalizedContent.split("\n");
+  // Only the first SNIPPET_MAX_CONTENT_LINES lines are ever inspected; the
+  // snippet still prints true (1-based) line numbers from the full array.
+  const scanLimit = Math.min(contentLines.length, SNIPPET_MAX_CONTENT_LINES);
 
-  const needleLines = needle.replace(/\r\n/g, "\n").split("\n");
-  const needleNorm = needleLines.map(normalizeLine);
+  const needleLines = needle
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .slice(0, SNIPPET_MAX_NEEDLE_LINES);
+  const needleNorm = needleLines.map((l) => normalizeLine(snippetLine(l)));
   while (needleNorm.length > 0 && needleNorm[0] === "") needleNorm.shift();
   while (needleNorm.length > 0 && needleNorm[needleNorm.length - 1] === "") {
     needleNorm.pop();
@@ -184,10 +216,12 @@ export function findNearestMatchSnippet(
 
   // (1) Whitespace / indentation-only mismatch.
   if (needleNorm.length > 0) {
-    for (let i = 0; i + needleNorm.length <= contentLines.length; i++) {
+    for (let i = 0; i + needleNorm.length <= scanLimit; i++) {
       let ok = true;
       for (let j = 0; j < needleNorm.length; j++) {
-        if (normalizeLine(contentLines[i + j]!) !== needleNorm[j]) {
+        if (
+          normalizeLine(snippetLine(contentLines[i + j] ?? "")) !== needleNorm[j]
+        ) {
           ok = false;
           break;
         }
@@ -212,20 +246,20 @@ export function findNearestMatchSnippet(
   // (2) Partial match / token similarity over a sliding window.
   const significant: Array<{ idx: number; text: string }> = [];
   needleLines.forEach((text, idx) => {
-    if (text.trim().length > 0) significant.push({ idx, text });
+    if (text.trim().length > 0) significant.push({ idx, text: snippetLine(text) });
   });
   if (significant.length === 0) return null;
 
   const windowLen = needleLines.length;
   let bestScore = 0;
   let bestStart = -1;
-  for (let i = 0; i < contentLines.length; i++) {
+  for (let i = 0; i < scanLimit; i++) {
     let sum = 0;
     let counted = 0;
     for (const sig of significant) {
       const ci = i + sig.idx;
-      if (ci >= contentLines.length) continue;
-      sum += lineSimilarity(contentLines[ci]!, sig.text);
+      if (ci >= scanLimit) continue;
+      sum += lineSimilarity(snippetLine(contentLines[ci]!), sig.text);
       counted += 1;
     }
     if (counted === 0) continue;
@@ -244,8 +278,8 @@ export function findNearestMatchSnippet(
   const charNorm = normalizeLine(characteristic.text).toLowerCase();
   let inclusionStart = -1;
   if (charNorm.length >= 4) {
-    for (let i = 0; i < contentLines.length; i++) {
-      const cn = normalizeLine(contentLines[i]!).toLowerCase();
+    for (let i = 0; i < scanLimit; i++) {
+      const cn = normalizeLine(snippetLine(contentLines[i]!)).toLowerCase();
       if (cn.length < 4) continue;
       if (cn.includes(charNorm) || charNorm.includes(cn)) {
         inclusionStart = i - characteristic.idx;
@@ -345,5 +379,6 @@ export function applySearchReplace(
     ok: true,
     updated: trimmed.updated!,
     replaced: replaceAll ? trimmed.count : 1,
+    trimmedFallback: true,
   };
 }

@@ -30,9 +30,11 @@ const MAX_SYMLINK_HOPS = 32;
  * Resolves `targetPath` to its true filesystem location while following every
  * symlink/junction along the path — including dangling leaf symlinks whose
  * target does not exist yet (which `fs.realpathSync` fails on with ENOENT).
- * Throws on symlink loops so they cannot bypass workspace containment.
+ * Also expands Windows 8.3 short names (`REALPA~1` → `RealPath`) through
+ * `fs.realpathSync`. Throws on symlink loops so they cannot bypass workspace
+ * containment.
  */
-function resolveRealPathThroughLinks(
+export function resolveRealPathThroughLinks(
   targetPath: string,
   remainingHops = MAX_SYMLINK_HOPS,
 ): string {

@@ -119,15 +119,59 @@ export class WorkspaceManager {
     } catch {
       exists = false;
     }
-    if (exists) return;
+    if (exists) {
+      // The current path exists, but an active shadow staging copy must still
+      // be OURS: a staging that was emptied/replaced/uninitialized outside the
+      // harness must not keep the agent pointed at foreign content.
+      if (this.sync && !this.stagingMarkerValid()) {
+        console.error(
+          "[doppo] active staging workspace failed marker verification; falling back to the default workspace root",
+        );
+        this.currentPath = this.defaultRoot;
+        this.sourcePath = null;
+        this.sync = null;
+      }
+      return;
+    }
     try {
       fs.mkdirSync(this.defaultRoot, { recursive: true });
-    } catch {
-      // Best-effort recreate if defaultRoot itself was deleted externally.
+    } catch (err) {
+      // Surface the failure: every subsequent caller keeps using the resolved
+      // default path, but the user must know the root could not be recreated.
+      console.error(
+        `[doppo] Failed to recreate default workspace root ${this.defaultRoot}:`,
+        err instanceof Error ? err.message : String(err),
+      );
     }
     this.currentPath = this.defaultRoot;
     this.sourcePath = null;
     this.sync = null;
+  }
+
+  /**
+   * Verifies the active staging copy's marker file: present, regular, and
+   * referencing the same Source directory. Fail closed on any I/O error.
+   */
+  private stagingMarkerValid(): boolean {
+    if (!this.sync) return false;
+    const markerPath = path.join(this.sync.stagingDir, STAGING_MARKER);
+    try {
+      const stat = fs.lstatSync(markerPath);
+      if (!stat.isFile() || stat.size > 64 * 1024) return false;
+      const parsed: unknown = JSON.parse(fs.readFileSync(markerPath, "utf8"));
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        return false;
+      }
+      const sourcePath = (parsed as Record<string, unknown>).sourcePath;
+      if (typeof sourcePath !== "string") return false;
+      const resolved = path.resolve(sourcePath);
+      return (
+        resolved === this.sync.sourceDir ||
+        normalizeFsPath(resolved) === normalizeFsPath(this.sync.sourceDir)
+      );
+    } catch {
+      return false;
+    }
   }
 
   /** The agent's working root (the staging copy when shadow mode is active). */
@@ -174,13 +218,7 @@ export class WorkspaceManager {
   }
 
   listProjects(): WorkspaceProject[] {
-    const projects: WorkspaceProject[] = [
-      {
-        name: path.basename(this.defaultRoot),
-        path: this.defaultRoot,
-        isDefault: true,
-      },
-    ];
+    const projects: WorkspaceProject[] = [];
 
     try {
       const entries = fs.readdirSync(this.defaultRoot, { withFileTypes: true });
@@ -203,9 +241,16 @@ export class WorkspaceManager {
           });
           return folded !== 0 ? folded : a.name.localeCompare(b.name);
         });
+      // The staging root itself (`doppo-workspace`) is an internal directory,
+      // not a selectable project; only explicit scratch projects are listed.
       projects.push(...subdirs);
-    } catch {
-      // defaultRoot is guaranteed to exist, ignore read errors
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT") {
+        console.warn(
+          `[doppo] failed to list workspace projects under ${this.defaultRoot}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
     }
 
     return projects;
@@ -331,9 +376,10 @@ export class WorkspaceManager {
       this.sourcePath !== null &&
       normalizeFsPath(this.sourcePath) === normalizeFsPath(resolved) &&
       this.sync !== null &&
-      // A staging copy removed outside the harness must be rebuilt, otherwise
-      // re-selecting the same Source would resolve to the dead staging path.
-      fs.existsSync(this.sync.stagingDir);
+      // A staging copy removed, emptied, or replaced outside the harness must
+      // be rebuilt, otherwise re-selecting the same Source would trust a dead
+      // or foreign staging directory.
+      this.stagingMarkerValid();
     if (!alreadySelected) {
       try {
         // Build from the real path: when `resolved` is a link under the staging

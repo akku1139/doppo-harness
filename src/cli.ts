@@ -5,7 +5,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveRuntimePaths } from "./config/paths.js";
 import { loadSettings } from "./config/settings.js";
-import { getDefaultWorkspaceRoot } from "./core/workspace-manager.js";
 import { createConsoleReporter } from "./observability/console-logger.js";
 import { resolvePackageRoot, startServer } from "./server/bootstrap.js";
 
@@ -39,7 +38,8 @@ Press Ctrl+C to stop.`;
 export function parseCliArgs(argv: string[]): Partial<CliOptions> & { help?: boolean } {
   const opts: Partial<CliOptions> & { help?: boolean } = {};
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]!;
+    const arg = argv[i];
+    if (arg === undefined) continue;
     // Support the common `--flag=value` spelling in addition to
     // `--flag value` (only for long flags, where `=` is unambiguous).
     const eq = arg.startsWith("--") ? arg.indexOf("=") : -1;
@@ -61,23 +61,39 @@ export function parseCliArgs(argv: string[]): Partial<CliOptions> & { help?: boo
       case "-p":
       case "--port": {
         const raw = next();
+        // Strict decimal only: rejects `0x10`, `1e3`, `12.5`, ` 12`.
+        if (!/^\d+$/.test(raw)) {
+          throw new Error(`invalid port: ${raw}`);
+        }
         const port = Number(raw);
-        if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+        if (port <= 0 || port > 65535) {
           throw new Error(`invalid port: ${raw}`);
         }
         opts.port = port;
         break;
       }
-      case "-h":
-        if (argv[i + 1] === undefined || argv[i + 1]!.startsWith("-")) {
+      case "-h": {
+        const following = argv[i + 1];
+        if (following === undefined || following.startsWith("-")) {
+          rejectInline();
           opts.help = true;
         } else {
-          opts.hostname = next();
+          const host = next();
+          if (!isValidHostname(host)) {
+            throw new Error(`invalid host: ${host}`);
+          }
+          opts.hostname = host;
         }
         break;
-      case "--host":
-        opts.hostname = next();
+      }
+      case "--host": {
+        const host = next();
+        if (!isValidHostname(host)) {
+          throw new Error(`invalid host: ${host}`);
+        }
+        opts.hostname = host;
         break;
+      }
       case "-c":
       case "--config":
         opts.config = next();
@@ -102,6 +118,35 @@ export function formatHostForUrl(hostname: string): string {
   return hostname.includes(":") && !hostname.startsWith("[")
     ? `[${hostname}]`
     : hostname;
+}
+
+/**
+ * Validates a `--host` value: a bare hostname, an IPv4 literal, a bracketed
+ * IPv6 literal, or a bare IPv6 literal. Embedded schemes (`http://`), a
+ * `host:port` suffix, and any whitespace are rejected.
+ */
+export function isValidHostname(host: string): boolean {
+  if (host === "" || /\s/.test(host)) return false;
+  if (host.includes("://")) return false;
+  if (host.startsWith("[")) {
+    // Bracketed IPv6 literal.
+    return /^\[[0-9a-fA-F:.]+\]$/.test(host);
+  }
+  if (host.includes(":")) {
+    // A colon is only valid inside a bare IPv6 literal (hex digits and
+    // colons, with at least one hex digit); `127.0.0.1:8080` is rejected.
+    return /^[0-9a-fA-F:]+$/.test(host) && host.replace(/:/g, "") !== "";
+  }
+  return true;
+}
+
+/** Extracts a Node error `code` via a type guard (no unsafe casts). */
+function errorCode(err: unknown): string | undefined {
+  if (typeof err === "object" && err !== null) {
+    const code = (err as Record<string, unknown>).code;
+    if (typeof code === "string") return code;
+  }
+  return undefined;
 }
 
 /**
@@ -151,11 +196,22 @@ export function parsePort(raw: string | number | undefined, fallback: number): n
   if (raw === undefined || (typeof raw === "string" && raw.trim() === "")) {
     return fallback;
   }
-  const port = Number(raw);
-  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+  if (typeof raw === "string") {
+    // Strict decimal only: rejects `0x10`, `1e3`, `12.5`, and signs.
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      throw new Error(`invalid PORT: ${raw}`);
+    }
+    const port = Number(trimmed);
+    if (port <= 0 || port > 65535) {
+      throw new Error(`invalid PORT: ${raw}`);
+    }
+    return port;
+  }
+  if (!Number.isInteger(raw) || raw <= 0 || raw > 65535) {
     throw new Error(`invalid PORT: ${raw}`);
   }
-  return port;
+  return raw;
 }
 
 async function main(): Promise<void> {
@@ -175,7 +231,12 @@ async function main(): Promise<void> {
   }
 
   const packageRoot = resolvePackageRoot();
-  const runtime = resolveRuntimePaths({ packageRoot, configPath: parsed.config });
+  // Only include `configPath` when it is actually defined so the optional
+  // property is never explicitly `undefined`.
+  const runtime = resolveRuntimePaths({
+    packageRoot,
+    ...(parsed.config !== undefined ? { configPath: parsed.config } : {}),
+  });
   let port: number;
   try {
     port = parsed.port ?? parsePort(process.env.PORT, 8787);
@@ -194,7 +255,7 @@ async function main(): Promise<void> {
   reporter.serverStart?.({
     url: `http://${formatHostForUrl(hostname)}:${port}`,
     rootDir: packageRoot,
-    workspace: getDefaultWorkspaceRoot(),
+    workspace: process.cwd(),
     logDir: runtime.logsDir,
   });
   console.log(
@@ -222,10 +283,7 @@ async function main(): Promise<void> {
       threadsStorePath: runtime.threadsStorePath,
     });
   } catch (err) {
-    const code =
-      typeof err === "object" && err !== null && "code" in err
-        ? (err as { code?: string }).code
-        : undefined;
+    const code = errorCode(err);
     if (code === "EADDRINUSE") {
       console.error(
         `[doppo] port ${port} is already in use. Use --port to pick a free port (or set $PORT).`,
@@ -244,23 +302,33 @@ async function main(): Promise<void> {
   if (open) openBrowser(`${openUrl}/`);
 
   let shuttingDown = false;
-  const shutdown = async (signal: string) => {
-    if (shuttingDown) return;
+  const shutdown = (signal: string): void => {
+    if (shuttingDown) {
+      // A second signal during shutdown means the user wants out now.
+      process.exit(130);
+    }
     shuttingDown = true;
     console.log(`[doppo] received ${signal}, shutting down…`);
     // Never hang forever: force-exit if a close stalls. unref() lets a clean
     // shutdown exit immediately without waiting for this timer.
     const forceExit = setTimeout(() => process.exit(0), 3_000);
     forceExit.unref();
-    try {
-      await started.close();
-    } finally {
-      clearTimeout(forceExit);
-      process.exit(0);
-    }
+    void started
+      .close()
+      .then(() => {
+        clearTimeout(forceExit);
+        process.exit(0);
+      })
+      .catch((err: unknown) => {
+        clearTimeout(forceExit);
+        console.error(
+          `[doppo] failed to close server: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        process.exit(1);
+      });
   };
-  process.on("SIGINT", () => void shutdown("SIGINT"));
-  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  process.on("SIGINT", () => shutdown("SIGINT"));
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
 }
 
 const invokedDirectly = (() => {
@@ -277,5 +345,10 @@ const invokedDirectly = (() => {
 })();
 
 if (invokedDirectly) {
-  void main();
+  // Early startup errors (resolveRuntimePaths, loadSettings, …) are reported
+  // cleanly instead of surfacing as unhandled rejections.
+  main().catch((err: unknown) => {
+    console.error(`[doppo] ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  });
 }

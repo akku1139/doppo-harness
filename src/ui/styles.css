@@ -1187,6 +1187,18 @@ body::before {
   flex-direction: column;
   gap: 16px;
 }
+.timeline-older {
+  display: flex;
+  justify-content: center;
+  padding: 2px 0 6px;
+}
+.timeline-older-btn {
+  height: 30px;
+  padding: 0 14px;
+  border-radius: 999px;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
 
 .turn { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 
@@ -5605,17 +5617,20 @@ textarea.input, .textarea {
 [data-theme="horizon-night"] {
   --bg-topbar: rgba(7, 9, 11, 0.94);
   --bg-inspector: rgba(6, 8, 13, 0.34);
+  /* Avoid full-height backdrop blur over the animated canvas (very expensive
+     on integrated GPUs). The gradient is slightly denser to keep the same
+     smoky glass contrast without re-blurring the WebGL frame every tick. */
   --bg-sidebar: linear-gradient(
     180deg,
-    rgba(6, 8, 13, 0.40) 0%,
-    rgba(6, 8, 13, 0.34) 28%,
-    rgba(6, 8, 13, 0.30) 44%,
-    rgba(6, 8, 13, 0.28) 50%,
-    rgba(6, 8, 13, 0.32) 58%,
-    rgba(6, 8, 13, 0.38) 82%,
-    rgba(6, 8, 13, 0.40) 100%
+    rgba(6, 8, 13, 0.58) 0%,
+    rgba(6, 8, 13, 0.54) 28%,
+    rgba(6, 8, 13, 0.50) 44%,
+    rgba(6, 8, 13, 0.48) 50%,
+    rgba(6, 8, 13, 0.52) 58%,
+    rgba(6, 8, 13, 0.56) 82%,
+    rgba(6, 8, 13, 0.58) 100%
   );
-  --sidebar-filter: blur(14px) saturate(104%);
+  --sidebar-filter: none;
   --sidebar-edge: rgba(255, 255, 255, 0.06);
   --sidebar-ink: #f1f4f8;
   --sidebar-ink-soft: #c9d2df;
@@ -5638,7 +5653,7 @@ textarea.input, .textarea {
   --glass-control-inset-hover: inset 0 1px 0 rgba(255, 255, 255, 0.095);
   --glass-control-shadow: 0 10px 30px rgba(0, 0, 0, 0.58), 0 1px 2px rgba(0, 0, 0, 0.36);
   --glass-control-shadow-sm: 0 4px 14px rgba(0, 0, 0, 0.36), 0 1px 2px rgba(0, 0, 0, 0.28);
-  --glass-control-filter: blur(22px) saturate(130%);
+  --glass-control-filter: blur(12px) saturate(130%);
   --glass-control-well: rgba(5, 8, 17, 0.54);
   --glass-control-well-focus: rgba(6, 10, 21, 0.72);
   --glass-control-selected: rgba(27, 38, 64, 0.86);
@@ -5715,6 +5730,12 @@ textarea.input, .textarea {
   background: var(--glass-control-bg);
   border-color: var(--glass-control-border);
   box-shadow: var(--glass-control-inset), 0 6px 16px -10px rgba(0, 0, 0, 0.78);
+}
+/* User bubbles are repeated many times in long threads; keep them opaque
+   enough to read without a per-bubble backdrop blur over the canvas. */
+[data-theme="horizon-night"] .msg-user-bubble {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 [data-theme="horizon-night"] .brand-logo svg { filter: none; }
 
@@ -6154,8 +6175,8 @@ textarea.input, .textarea {
   border-radius: 14px;
   background-color: rgba(11, 14, 22, 0.92);
   background-clip: padding-box;
-  backdrop-filter: blur(26px) saturate(125%);
-  -webkit-backdrop-filter: blur(26px) saturate(125%);
+  backdrop-filter: blur(16px) saturate(125%);
+  -webkit-backdrop-filter: blur(16px) saturate(125%);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.06),
     0 20px 52px rgba(0, 0, 0, 0.72),
@@ -6479,6 +6500,73 @@ textarea.input, .textarea {
   color: rgba(196, 206, 222, 0.72);
 }
 
+/* Memory scope switcher, topic chips & discovered rules bar */
+.memory-scope-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.05);
+}
+.memory-scope-btn {
+  height: 22px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+.memory-scope-btn:hover { color: var(--text-primary); }
+.memory-scope-btn[data-active="true"] {
+  background: rgba(255, 255, 255, 0.13);
+  color: var(--text-primary);
+}
+.memory-topics-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.memory-topic-chip {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+.memory-topic-chip:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-primary);
+}
+.memory-topic-chip[data-active="true"] {
+  background: rgba(255, 255, 255, 0.14);
+  color: var(--text-primary);
+}
+.memory-rules-bar {
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* ---- General buttons & user bubble: same smoked-glass craft ------------- */
 
 [data-theme="horizon-night"] .btn {
@@ -6750,6 +6838,376 @@ textarea.input, .textarea {
   .composer-actions { gap: 4px; }
   .composer-model-trigger { max-width: 86px; padding: 0 6px; font-size: 11px; }
   .composer-model-sep, .composer-model-effort { display: none; }
+}
+
+/* ==========================================================================
+   v0.7.0 UI Polish & Feature Surfaces
+   1. Topbar container-query metrics rail (zero overlap at 1280px+inspector)
+   2. Dark native custom checkboxes (horizon-night)
+   3. Calm borderless MODEL tab provider pills
+   4. Composer image attachments, mid-run steering, cost pill, checkpoints
+   ========================================================================== */
+
+/* ===== 1. Topbar metrics: clipped rail, never overlap ===== */
+.topbar {
+  container-type: inline-size;
+  container-name: topbar;
+}
+
+.topbar-metrics {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.topbar > .badge-tooltip {
+  top: calc(100% - 2px);
+  right: 12px;
+  z-index: 60;
+}
+.topbar:has(#badgeTokens:hover) > #badgeTokensTip,
+.topbar:has(#badgeTokens:focus-visible) > #badgeTokensTip {
+  display: flex;
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
+}
+
+@container topbar (max-width: 980px) {
+  .topbar-metrics #badgeCircuit { display: none; }
+}
+@container topbar (max-width: 920px) {
+  .topbar-metrics #badgeTurn { display: none; }
+  .topbar-metrics #badgeModel { max-width: 120px; }
+}
+@container topbar (max-width: 760px) {
+  .topbar-metrics .badge-cache { display: none; }
+}
+@container topbar (max-width: 700px) {
+  .topbar-metrics #badgeModel { display: none; }
+}
+@container topbar (max-width: 580px) {
+  .topbar > .status-pill { display: none; }
+}
+@container topbar (max-width: 480px) {
+  .topbar-metrics #badgeCost { display: none; }
+}
+
+/* ===== 2. Dark native custom checkboxes ===== */
+[data-theme="horizon-night"] {
+  color-scheme: dark;
+}
+
+[data-theme="horizon-night"] input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  color-scheme: dark;
+  accent-color: var(--accent-primary);
+  display: inline-block;
+  vertical-align: middle;
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  padding: 0;
+  flex-shrink: 0;
+  border: 1px solid rgba(195, 214, 255, 0.22);
+  border-radius: 4.5px;
+  background-color: rgba(7, 11, 20, 0.72);
+  background-image: none;
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 11px 11px;
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.50),
+    inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+[data-theme="horizon-night"] input[type="checkbox"]:hover {
+  border-color: rgba(195, 214, 255, 0.36);
+  background-color: rgba(12, 18, 32, 0.86);
+}
+
+[data-theme="horizon-night"] input[type="checkbox"]:checked {
+  border-color: rgba(190, 214, 255, 0.70);
+  background-color: var(--accent-primary);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.2 6.2 4.7 8.7 9.8 3.4' fill='none' stroke='%2308101f' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.38),
+    0 2px 8px rgba(0, 0, 0, 0.35);
+}
+
+[data-theme="horizon-night"] input[type="checkbox"]:checked:hover {
+  background-color: #a8c8ff;
+}
+
+[data-theme="horizon-night"] input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--focus-ring, #b4d2ff);
+  outline-offset: 2px;
+}
+
+[data-theme="horizon-night"] input[type="checkbox"]:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* ===== 3. MODEL tab provider pills match .cm-prov-pill ===== */
+[data-theme="horizon-night"] .provider-pills {
+  gap: 2px;
+}
+
+[data-theme="horizon-night"] .provider-pill {
+  height: 26px;
+  padding: 0 9px;
+  gap: 5px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background-color: transparent;
+  box-shadow: none;
+  color: rgba(196, 206, 222, 0.64);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+[data-theme="horizon-night"] .provider-pill:hover {
+  background-color: rgba(255, 255, 255, 0.055);
+  border-color: transparent;
+  box-shadow: none;
+  color: #edf2fa;
+}
+
+[data-theme="horizon-night"] .provider-pill[data-active="true"] {
+  background-color: rgba(255, 255, 255, 0.10);
+  border-color: transparent;
+  box-shadow: none;
+  color: #ffffff;
+}
+
+[data-theme="horizon-night"] .provider-pill .provider-dot {
+  width: 5px;
+  height: 5px;
+  background: rgba(164, 176, 196, 0.52);
+  box-shadow: none;
+}
+
+[data-theme="horizon-night"] .provider-pill .provider-dot[data-connected="true"] {
+  background: #58c98e;
+  box-shadow: none;
+}
+
+[data-theme="horizon-night"] .provider-divider {
+  margin: 2px 4px;
+  background: rgba(255, 255, 255, 0.07);
+}
+
+/* ===== 4a. Composer image attachments + user bubble thumbnails ===== */
+.composer-attachments {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.composer-attachments::-webkit-scrollbar { display: none; }
+.composer-attachments.hidden { display: none; }
+
+.composer-attachment {
+  position: relative;
+  flex: 0 0 auto;
+  width: 42px;
+  height: 42px;
+  border-radius: 9px;
+  overflow: hidden;
+  border: 1px solid var(--glass-control-border, var(--border-subtle));
+  background: var(--glass-control-well, var(--overlay-softer));
+  box-shadow: var(--glass-control-inset, var(--highlight-inset));
+}
+.composer-attachment img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.composer-attachment-remove {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(5, 8, 15, 0.78);
+  color: #f2f6ff;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  backdrop-filter: blur(6px);
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+.composer-attachment-remove:hover {
+  background: var(--status-error);
+  color: var(--on-error);
+}
+.composer-attachment-remove:focus-visible {
+  outline: 2px solid var(--focus-ring, #b4d2ff);
+  outline-offset: 1px;
+}
+
+.composer-box[data-drag="true"],
+[data-theme="horizon-night"] .composer-box[data-drag="true"] {
+  border-color: var(--accent-primary);
+  box-shadow: 0 0 0 3px var(--accent-soft), var(--composer-shadow, none);
+}
+
+.msg-user-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.msg-user-thumb {
+  width: 68px;
+  height: 68px;
+  object-fit: cover;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(5, 8, 15, 0.5);
+}
+
+/* ===== 4b. Mid-run steering indicator ===== */
+.composer-steer {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px 0;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.35;
+  letter-spacing: 0.02em;
+  color: var(--text-muted);
+}
+.composer-steer.hidden { display: none; }
+
+.composer-steer-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--accent-primary);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+  animation: pulse-dot 1.6s ease-in-out infinite;
+}
+.composer-steer[data-armed="true"] { color: var(--text-secondary); }
+.composer-steer[data-armed="true"] .composer-steer-dot {
+  background: var(--status-running);
+  box-shadow: 0 0 0 2px var(--success-soft);
+}
+
+.msg-user-steer .msg-user-bubble {
+  border-color: var(--accent-primary);
+  opacity: 0.88;
+}
+.msg-user-steer .msg-user-meta { color: var(--accent-primary); }
+
+/* ===== 4c. Cost & cache presentation ===== */
+.badge.badge-cost {
+  gap: 0;
+  font-variant-numeric: tabular-nums;
+}
+.badge-tooltip .tt-value.accent {
+  color: var(--accent-primary);
+}
+
+/* ===== 4d. Checkpoints / Rollback ===== */
+.checkpoints-section {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.checkpoints-toolbar {
+  padding-bottom: 8px;
+}
+
+.checkpoints-empty {
+  padding: 8px 2px 2px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.checkpoints-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.checkpoint-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: var(--overlay-softer);
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+.checkpoint-row:hover {
+  border-color: var(--border-strong);
+  background: var(--overlay-soft);
+}
+
+.checkpoint-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.checkpoint-label {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.checkpoint-meta {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.checkpoint-rollback,
+[data-theme="horizon-night"] .checkpoint-rollback {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 10.5px;
+  border-radius: 7px;
+  flex-shrink: 0;
+}
+.checkpoint-rollback:hover:not(:disabled),
+[data-theme="horizon-night"] .checkpoint-rollback:hover:not(:disabled) {
+  color: var(--status-warn);
+  border-color: var(--status-warn);
+  background: var(--warn-soft);
 }
 
 @media (prefers-reduced-motion: reduce) {

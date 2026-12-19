@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -29,6 +30,96 @@ function loadTypeScript(): TsModule | null {
 
 const TS_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts"]);
 
+/**
+ * Diagnostics used to re-parse the whole tsconfig project on every single
+ * edit (one program per file touched). The three caches below keep the parsed
+ * config, the parsed SourceFiles and the last Program alive so repeated edits
+ * only re-check what actually changed.
+ */
+interface ConfigCacheEntry {
+  tsconfigPath: string;
+  mtimeMs: number;
+  rootNames: string[];
+  options: tsTypes.CompilerOptions;
+}
+
+interface ProgramCacheEntry {
+  tsconfigPath: string;
+  signature: string;
+  program: tsTypes.Program;
+}
+
+let configCache: ConfigCacheEntry | null = null;
+let programCache: ProgramCacheEntry | null = null;
+
+const sourceFileCache = new Map<
+  string,
+  { version: string; sourceFile: tsTypes.SourceFile }
+>();
+const MAX_SOURCE_FILE_CACHE = 6000;
+
+function fileVersion(fileName: string): string {
+  try {
+    const st = fs.statSync(fileName);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return "missing";
+  }
+}
+
+/** Content fingerprint of every project file; unchanged signature = cached diagnostics. */
+function computeSignature(rootNames: readonly string[]): string {
+  const hash = crypto.createHash("sha1");
+  for (const name of rootNames) {
+    hash.update(`${name}:${fileVersion(name)}\n`);
+  }
+  return hash.digest("hex");
+}
+
+/**
+ * Compiler host that reuses parsed SourceFiles across programs while their
+ * mtime/size are unchanged, so an edit re-parses one file instead of the project.
+ */
+function createCachingHost(
+  ts: TsModule,
+  options: tsTypes.CompilerOptions,
+): tsTypes.CompilerHost {
+  const host = ts.createCompilerHost(options, true);
+  const baseGetSourceFile = host.getSourceFile.bind(host);
+  host.getSourceFile = (
+    fileName,
+    languageVersionOrOptions,
+    onError,
+    shouldCreateNewSourceFile,
+  ) => {
+    if (shouldCreateNewSourceFile) {
+      return baseGetSourceFile(
+        fileName,
+        languageVersionOrOptions,
+        onError,
+        shouldCreateNewSourceFile,
+      );
+    }
+    const version = fileVersion(fileName);
+    const cached = sourceFileCache.get(fileName);
+    if (cached && cached.version === version) return cached.sourceFile;
+    const sourceFile = baseGetSourceFile(
+      fileName,
+      languageVersionOrOptions,
+      onError,
+      shouldCreateNewSourceFile,
+    );
+    if (sourceFile) {
+      if (sourceFileCache.size >= MAX_SOURCE_FILE_CACHE) {
+        sourceFileCache.clear();
+      }
+      sourceFileCache.set(fileName, { version, sourceFile });
+    }
+    return sourceFile;
+  };
+  return host;
+}
+
 function findNearestTsConfig(
   filePath: string,
   rootDir: string,
@@ -52,6 +143,38 @@ function findNearestTsConfig(
   return null;
 }
 
+function loadProjectConfig(
+  ts: TsModule,
+  tsconfigPath: string,
+  options: tsTypes.CompilerOptions,
+): { rootNames: string[]; options: tsTypes.CompilerOptions } | null {
+  let mtimeMs = -1;
+  try {
+    mtimeMs = fs.statSync(tsconfigPath).mtimeMs;
+  } catch {
+    return null;
+  }
+  if (configCache && configCache.tsconfigPath === tsconfigPath && configCache.mtimeMs === mtimeMs) {
+    return { rootNames: configCache.rootNames, options: configCache.options };
+  }
+  const readResult = ts.readConfigFile(tsconfigPath, ts.sys.readFile);
+  if (readResult.error) return null;
+  const parsed = ts.parseJsonConfigFileContent(
+    readResult.config,
+    ts.sys,
+    path.dirname(tsconfigPath),
+    undefined,
+    tsconfigPath,
+  );
+  const merged: tsTypes.CompilerOptions = {
+    ...parsed.options,
+    ...options,
+  };
+  const rootNames = [...(parsed.fileNames ?? [])];
+  configCache = { tsconfigPath, mtimeMs, rootNames, options: merged };
+  return { rootNames, options: merged };
+}
+
 export function getTypeScriptDiagnostics(
   filePath: string,
   rootDir: string,
@@ -68,32 +191,42 @@ export function getTypeScriptDiagnostics(
     const ts = loadTypeScript();
     if (!ts) return [];
 
-    const readResult = ts.readConfigFile(tsconfigPath, ts.sys.readFile);
-    if (readResult.error) return [];
-
-    const parsed = ts.parseJsonConfigFileContent(
-      readResult.config,
-      ts.sys,
-      path.dirname(tsconfigPath),
-      undefined,
-      tsconfigPath,
-    );
-
-    const options: tsTypes.CompilerOptions = {
-      ...parsed.options,
+    const config = loadProjectConfig(ts, tsconfigPath, {
       noEmit: true,
       skipLibCheck: true,
-    };
+    });
+    if (!config) return [];
 
-    const rootNames = [...(parsed.fileNames ?? [])];
+    // Copy before pushing: `config.rootNames` is the shared cache entry —
+    // mutating it in place would leak this file into every later lookup's
+    // program (and its signature) forever.
+    const rootNames = [...config.rootNames];
+    const options = config.options;
     const normalizedTarget = normalizeFsPath(absPath);
-    if (
-      !rootNames.some((name) => normalizeFsPath(name) === normalizedTarget)
-    ) {
+    if (!rootNames.some((name) => normalizeFsPath(name) === normalizedTarget)) {
       rootNames.push(absPath);
     }
 
-    const program = ts.createProgram({ rootNames, options });
+    // Unchanged project = cached program = cached diagnostics (no re-check).
+    const signature = computeSignature(rootNames);
+    let program: tsTypes.Program;
+    if (
+      programCache &&
+      programCache.tsconfigPath === tsconfigPath &&
+      programCache.signature === signature
+    ) {
+      program = programCache.program;
+    } else {
+      const host = createCachingHost(ts, options);
+      program = ts.createProgram({
+        rootNames,
+        options,
+        host,
+        ...(programCache ? { oldProgram: programCache.program } : {}),
+      });
+      programCache = { tsconfigPath, signature, program };
+    }
+
     const sourceFile = program
       .getSourceFiles()
       .find((sf) => normalizeFsPath(sf.fileName) === normalizedTarget);
@@ -123,8 +256,19 @@ export function getTypeScriptDiagnostics(
       });
     }
     return result;
-  } catch {
-    return [];
+  } catch (err) {
+    // Never fail silently: a broken type-check pipeline is reported to the model
+    // instead of looking like "no errors".
+    const msg = err instanceof Error ? err.message : String(err);
+    return [
+      {
+        line: 1,
+        col: 1,
+        code: 0,
+        message: `型診断の実行に失敗しました: ${msg}`,
+        severity: "warning",
+      },
+    ];
   }
 }
 
@@ -141,7 +285,18 @@ export function formatDiagnosticsBlock(
       .join("/") || path.basename(filePath);
   const lines = [`\n--- type diagnostics (${relPath}) ---`];
   for (const d of diagnostics) {
-    lines.push(`L${d.line}:${d.col} TS${d.code}: ${d.message}`);
+    lines.push(
+      d.severity === "warning" && d.code === 0
+        ? `${d.message}`
+        : `L${d.line}:${d.col} TS${d.code}: ${d.message}`,
+    );
   }
   return lines.join("\n");
+}
+
+/** Test hook: drop the program/config/source-file caches. */
+export function __resetDiagnosticsCaches(): void {
+  configCache = null;
+  programCache = null;
+  sourceFileCache.clear();
 }

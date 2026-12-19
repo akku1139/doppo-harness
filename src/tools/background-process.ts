@@ -42,6 +42,17 @@ function killTree(pid: number | undefined, child?: ChildProcess): void {
           // ignore
         }
       });
+      // `taskkill` may also FAIL with a non-zero exit (missing binary flags,
+      // access denied, PID already reaped): without this the tree leaks.
+      killer.on("exit", (code) => {
+        if (code !== 0) {
+          try {
+            child?.kill();
+          } catch {
+            // ignore
+          }
+        }
+      });
       killer.unref();
     } catch {
       try {
@@ -114,10 +125,12 @@ export class BackgroundProcessManager {
     };
 
     try {
-      const approvalMode = ctx.bashApprovalMode ?? "never";
+      // Fail-closed: when the context omits an approval mode, classify the
+      // command and require approval for anything dangerous.
+      const approvalMode = ctx.bashApprovalMode ?? "dangerous";
       const approvalCheck = needsBashApproval(approvalMode, command, ctx.rootDir, {
-        extraDirs: ctx.extraDirs ? [...ctx.extraDirs] : undefined,
-        doppoHome: ctx.doppoHome,
+        ...(ctx.extraDirs ? { extraDirs: [...ctx.extraDirs] } : {}),
+        ...(ctx.doppoHome !== undefined ? { doppoHome: ctx.doppoHome } : {}),
       });
       if (approvalCheck.required) {
         if (!ctx.requestBashApproval) {
@@ -291,17 +304,17 @@ export class BackgroundProcessManager {
 }
 
 const StartBgSchema = z.object({
-  command: z.string().min(1),
+  command: z.string().trim().min(1).max(20_000),
   wait_ms: z.number().int().min(100).max(10_000).optional(),
 });
 
 const ReadBgSchema = z.object({
-  process_id: z.string().min(1),
+  process_id: z.string().trim().min(1).max(64),
   tail_chars: z.number().int().min(200).max(16_000).optional(),
 });
 
 const StopBgSchema = z.object({
-  process_id: z.string().min(1),
+  process_id: z.string().trim().min(1).max(64),
 });
 
 export function createStartBackgroundProcessTool(): HarnessTool<z.infer<typeof StartBgSchema>> {

@@ -1,4 +1,6 @@
 import type { GoalState } from "./goal-store.js";
+import type { CheckpointSummary } from "./checkpoint-store.js";
+import type { CostBreakdown } from "./cost-tracker.js";
 
 export interface ToolCall {
   id: string;
@@ -82,6 +84,7 @@ export type HarnessEvent =
       maxSteps: number;
       usage: TurnUsage;
       totalUsage: TurnUsage;
+      cost?: CostBreakdown;
     }
   | {
       type: "circuit-status";
@@ -109,6 +112,8 @@ export type HarnessEvent =
       summary: string;
     }
   | { type: "notice"; text: string }
+  | { type: "steer-applied"; text: string; images?: ImageAttachment[] }
+  | { type: "checkpoint-created"; checkpoint: CheckpointSummary }
   | {
       type: "bash-approval-request";
       id: string;
@@ -184,6 +189,7 @@ export function isEphemeralContextMessage(msg: Msg): boolean {
 export interface RuntimeContext {
   workspaceName?: string;
   workspacePath?: string;
+  workspaceSourcePath?: string;
   /** e.g. "default-workspace" or "local-directory". */
   workspaceMode?: string;
   task?: string;
@@ -203,6 +209,14 @@ export interface SessionState {
    * refreshed by write_memory. Tail-injected (inline or as an index) only.
    */
   readonly projectMemory?: string;
+  /** Ephemeral mirror of the global (cross-project) user memory body. */
+  readonly globalMemory?: string;
+  /** Topic file index for project-scoped memory. */
+  readonly projectMemoryTopics?: readonly { topic: string; chars: number; lines: number; updatedAt: string }[];
+  /** Topic file index for global-scoped memory. */
+  readonly globalMemoryTopics?: readonly { topic: string; chars: number; lines: number; updatedAt: string }[];
+  /** Discovered repository-local rules (AGENTS.md / CLAUDE.md / .doppo/rules.md). */
+  readonly projectRules?: string;
   /** Extra read-only directories registered via /add-dir (absolute paths). */
   readonly extraDirs?: readonly string[];
   /** Skill applied to this thread via /skills; injected at the tail only. */

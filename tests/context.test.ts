@@ -1,0 +1,79 @@
+import { describe, expect, it } from "vitest";
+import { ContextManager, estimateTokens, pruneOldToolOutputs, truncateHeadTail } from "../src/core/context-manager.js";
+import { toModelMessages } from "../src/core/llm-client.js";
+import { Session } from "../src/core/session.js";
+import type { Msg } from "../src/core/types.js";
+
+const call = (id: string) => ({ id, name: "read_file", arguments: '{"path":"notes.txt"}' });
+
+describe("model context", () => {
+  it("enforces the output cap on Unicode, including the omission marker", () => {
+    const input = "始😀" + "𠮷".repeat(250) + "😺終";
+    const result = truncateHeadTail(input, 60);
+    expect(result.truncated).toBe(true);
+    expect(Array.from(result.text).length).toBeLessThanOrEqual(60);
+    expect(result.text).toMatch(/^始😀/u);
+    expect(result.text).toMatch(/😺終$/u);
+    expect(result.text).toContain("省略");
+  });
+
+  it("clips numbered output on complete lines and reports the omitted lines", () => {
+    const lines = Array.from({ length: 200 }, (_, i) => (i + 1) + " | const example = 42;");
+    const result = truncateHeadTail(lines.join("\n"), 220);
+    const [head, tail] = result.text.split(/\n…\(\d+ 文字 \/ \d+ 行省略\)…\n/u);
+    expect(tail).toBeDefined();
+    expect(Array.from(result.text).length).toBeLessThanOrEqual(220);
+    const kept = [...head!.split("\n"), ...tail!.split("\n")];
+    expect(kept.every((line) => lines.includes(line))).toBe(true);
+    expect(result.text).toContain((lines.length - kept.length) + " 行省略");
+    expect(truncateHeadTail("😀".repeat(30), 1)).toEqual({ text: "😀", truncated: true });
+  });
+
+  it("keeps native tool call/result pairs coherent across compaction and prompt building", () => {
+    const session = new Session();
+    for (const id of ["first", "second", "third"]) {
+      session.push({ role: "user", content: "inspect " + id });
+      session.push({ role: "assistant", content: null, calls: [call(id)] });
+      session.push({ role: "tool", name: "read_file", id, output: "file contents" });
+    }
+    session.compact("Previous work was summarized.", 2);
+    const { messages } = new ContextManager().buildPrompt("system", session);
+    const pairs = messages.flatMap((message, index) =>
+      message.role === "assistant"
+        ? message.calls.map(({ id }) => [id, messages[index + 1]])
+        : [],
+    );
+    expect(pairs).toEqual([
+      ["second", expect.objectContaining({ role: "tool", id: "second" })],
+      ["third", expect.objectContaining({ role: "tool", id: "third" })],
+    ]);
+  });
+
+  it("prunes old tool output while retaining fresh output and tool IDs", () => {
+    const assistant = (id: string): Msg => ({ role: "assistant", content: null, calls: [call(id)] });
+    const tool = (id: string): Msg => ({ role: "tool", id, name: "read_file", output: "内容\n".repeat(2000) });
+    const messages = [assistant("old"), tool("old"), assistant("recent"), tool("recent")];
+    const pruned = pruneOldToolOutputs(messages, { keepRecentTurns: 1 });
+    expect(pruned.messages[1]).toMatchObject({ id: "old", output: expect.stringContaining("[pruned tool output:") });
+    expect(pruned.messages[3]).toBe(messages[3]);
+    expect(estimateTokens(pruned.messages)).toBeLessThan(estimateTokens(messages));
+  });
+
+  it("keeps image attachments inside the paired result sent to native tool providers", () => {
+    const messages: Msg[] = [
+      { role: "assistant", content: null, calls: [{ ...call("picture"), name: "read_image" }] },
+      {
+        role: "tool", id: "picture", name: "read_image", output: "screenshot",
+        images: [{ base64: "aW1hZ2U=", mediaType: "image/png" }],
+      },
+    ];
+    const model = toModelMessages(messages);
+    expect(model[1]).toMatchObject({
+      role: "tool",
+      content: [{
+        type: "tool-result", toolCallId: "picture",
+        output: { type: "content", value: [{ type: "text", text: "screenshot" }, { type: "file-data", mediaType: "image/png" }] },
+      }],
+    });
+  });
+});

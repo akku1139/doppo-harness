@@ -33,7 +33,7 @@ const MAX_EXPORTS_PER_FILE = 60;
 const MAX_OUTPUT_CHARS = 16_000;
 
 const RepoOverviewInputSchema = z.object({
-  path: z.string().optional(),
+  path: z.string().trim().max(1024).optional(),
   max_depth: z.number().int().min(1).max(20).optional(),
 });
 

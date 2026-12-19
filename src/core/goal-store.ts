@@ -60,13 +60,23 @@ function asString(v: unknown, maxChars: number): string {
   return Array.from(v).slice(0, maxChars).join("");
 }
 
-function asBool(v: unknown): boolean {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Strict boolean coercion: only real booleans and the trimmed, case-insensitive
+ * strings "true"/"false"/"1"/"0" are accepted. Everything else falls back to
+ * `fallback` — never `Boolean(v)`, so junk like `"yes"`/`[]` cannot flip a flag.
+ */
+function asBool(v: unknown, fallback: boolean = false): boolean {
   if (typeof v === "boolean") return v;
-  // Tolerate stringified booleans from older/looser clients without treating
-  // `"false"` as truthy.
-  if (v === "true") return true;
-  if (v === "false") return false;
-  return Boolean(v);
+  if (typeof v === "string") {
+    const trimmed = v.trim().toLowerCase();
+    if (trimmed === "true" || trimmed === "1") return true;
+    if (trimmed === "false" || trimmed === "0") return false;
+  }
+  return fallback;
 }
 
 function asEnum<T extends string>(v: unknown, allowed: readonly T[], fallback: T): T {
@@ -96,16 +106,18 @@ export function normalizeGoalTask(raw: GoalTaskInput, index: number, usedIds: Se
 }
 
 export function normalizeGoalState(raw: unknown): GoalState {
-  const r = (raw ?? {}) as Record<string, unknown>;
+  const r = isRecord(raw) ? raw : {};
   const tasks: GoalTask[] = [];
   const usedIds = new Set<string>();
   if (Array.isArray(r.tasks)) {
     for (let i = 0; i < r.tasks.length; i++) {
-      const task = normalizeGoalTask((r.tasks[i] ?? {}) as GoalTaskInput, i, usedIds);
+      const rawTask = r.tasks[i];
+      if (!isRecord(rawTask)) continue;
+      const task = normalizeGoalTask(rawTask, i, usedIds);
       if (task) tasks.push(task);
     }
   }
-  const p = (r.progress ?? {}) as Record<string, unknown>;
+  const p = isRecord(r.progress) ? r.progress : {};
   const maxAuto = typeof r.maxAutoContinues === "number" && Number.isFinite(r.maxAutoContinues)
     ? Math.max(1, Math.min(MAX_AUTO_CONTINUES_LIMIT, Math.floor(r.maxAutoContinues)))
     : 3;
@@ -152,6 +164,12 @@ export function pendingWork(state: GoalState): boolean {
   return state.status !== "idle" || state.goal.trim().length > 0;
 }
 
+interface GoalTaskAddition {
+  id?: string;
+  title: string;
+  status?: "todo" | "doing";
+}
+
 export interface AgentGoalPatch {
   goal?: string;
   /** Agent tools use snake_case; mixed UI patches may use camelCase. */
@@ -162,7 +180,7 @@ export interface AgentGoalPatch {
   autoContinue?: boolean;
   max_auto_continues?: number;
   maxAutoContinues?: number;
-  add_task?: { id?: string; title: string };
+  add_task?: GoalTaskAddition | GoalTaskAddition[];
   update_task?: { id: string; status?: GoalTaskStatus; note?: string; title?: string };
   progress?: Partial<GoalProgress>;
   /** Reserved for the loop itself (run-start reset / spend accounting). */
@@ -207,16 +225,17 @@ export function applyGoalPatch(
     );
   }
 
-  if (patch.add_task && typeof patch.add_task.title === "string" && patch.add_task.title.trim()) {
+  if (patch.add_task) {
+    const additions = Array.isArray(patch.add_task) ? patch.add_task : [patch.add_task];
     const usedIds = new Set(next.tasks.map((t) => t.id));
-    let id = patch.add_task.id?.trim() || `t${next.tasks.length + 1}`;
-    while (usedIds.has(id)) id = `${id}-x${usedIds.size + 1}`;
-    usedIds.add(id);
-    next.tasks.push({
-      id,
-      title: asString(patch.add_task.title, MAX_TASK_TITLE_CHARS).trim(),
-      status: "todo",
-    });
+    for (const task of additions) {
+      const title = asString(task.title, MAX_TASK_TITLE_CHARS).trim();
+      if (!title) continue;
+      let id = task.id?.trim() || `t${next.tasks.length + 1}`;
+      while (usedIds.has(id)) id = `${id}-x${usedIds.size + 1}`;
+      usedIds.add(id);
+      next.tasks.push({ id, title, status: task.status === "doing" ? "doing" : "todo" });
+    }
   }
 
   if (patch.update_task && typeof patch.update_task.id === "string") {
@@ -229,7 +248,9 @@ export function applyGoalPatch(
         task.status = patch.update_task.status;
       }
       if (typeof patch.update_task.note === "string") {
-        task.note = asString(patch.update_task.note, MAX_TASK_TITLE_CHARS).trim() || undefined;
+        const note = asString(patch.update_task.note, MAX_TASK_TITLE_CHARS).trim();
+        if (note) task.note = note;
+        else delete task.note;
       }
       if (typeof patch.update_task.title === "string" && patch.update_task.title.trim()) {
         task.title = asString(patch.update_task.title, MAX_TASK_TITLE_CHARS).trim();
@@ -282,9 +303,14 @@ export function applyGoalPatch(
  * Human-facing patch sanitizer for the REST API: strict whitelist, clamped
  * strings, enum validation, full task-list replacement support.
  */
-export function sanitizeGoalPatch(body: unknown): Partial<GoalState> {
+export type SanitizedGoalPatch = Partial<Omit<GoalState, "progress">> & {
+  /** Partial by design: only the fields the caller actually sent. */
+  progress?: Partial<GoalProgress>;
+};
+
+export function sanitizeGoalPatch(body: unknown): SanitizedGoalPatch {
   const b = (body ?? {}) as Record<string, unknown>;
-  const patch: Partial<GoalState> = {};
+  const patch: SanitizedGoalPatch = {};
   if (typeof b.goal === "string") patch.goal = asString(b.goal, MAX_GOAL_TEXT_CHARS);
   if (typeof b.verificationContract === "string") {
     patch.verificationContract = asString(b.verificationContract, MAX_GOAL_TEXT_CHARS);
@@ -328,7 +354,7 @@ export function sanitizeGoalPatch(body: unknown): Partial<GoalState> {
       progress.blockers = asString(blockers, MAX_GOAL_TEXT_CHARS);
     }
     if (Object.keys(progress).length > 0) {
-      patch.progress = progress as GoalProgress;
+      patch.progress = progress;
     }
   }
   return patch;
@@ -374,6 +400,9 @@ export function buildGoalContextBlock(state: GoalState): string | null {
   const lines: string[] = ["<goal-state>"];
   lines.push(`Goal: ${state.goal.trim() || "(未設定)"}`);
   lines.push(`Status: ${state.status}`);
+  lines.push(
+    "ゴールは保持された作業状態です。今回のユーザー指示で依頼された範囲だけを実行してください。ゴール・進捗・適用先の確認だけなら、既知の状態を答えて終了してください。確認のために作業を再開したり、ゴールを更新したり、テストや適用を実行したりしないでください。",
+  );
   if (state.verificationContract.trim()) {
     lines.push(
       `Verification contract: ${state.verificationContract.trim()}（完了の前に必ず検証し、根拠を最終レポートに含めてください）`,

@@ -2,7 +2,12 @@ import fs from "node:fs/promises";
 import { z } from "zod";
 import type { HarnessTool } from "./registry.js";
 import { createBackup, resolveSafePath, restoreBackup } from "./safety/backup.js";
-import { normalizeFsPath } from "./safety/path-utils.js";
+import { writeBlockedReason } from "./safety/sensitive-paths.js";
+import {
+  editReadGuardError,
+  offsetRanges,
+  searchOccurrenceRanges,
+} from "./safety/read-guard.js";
 import { checkSyntax } from "./safety/syntax-check.js";
 import {
   formatDiagnosticsBlock,
@@ -15,12 +20,14 @@ import {
 } from "./safety/search-replace.js";
 
 const EditFileInputSchema = z.object({
-  path: z.string().min(1),
-  search: z.string().min(1),
-  replace: z.string(),
+  path: z.string().trim().min(1).max(1024),
+  // NOTE: search/replace are raw content — never trimmed, whitespace is
+  // semantically significant for matching.
+  search: z.string().min(1).max(200_000),
+  replace: z.string().max(500_000),
   replace_all: z.boolean().optional(),
-  start_line: z.number().int().min(1).optional(),
-  end_line: z.number().int().min(1).optional(),
+  start_line: z.number().int().min(1).max(10_000_000).optional(),
+  end_line: z.number().int().min(1).max(10_000_000).optional(),
 });
 
 type EditFileInput = z.infer<typeof EditFileInputSchema>;
@@ -39,6 +46,11 @@ export function createEditFileTool(): HarnessTool<EditFileInput> {
     async execute(args, ctx) {
       const target = resolveSafePath(ctx.rootDir, args.path);
 
+      const blocked = writeBlockedReason(target, ctx.rootDir);
+      if (blocked) {
+        return { ok: false, output: `ERROR: ${blocked}` };
+      }
+
       let original: string;
       try {
         original = await fs.readFile(target, "utf8");
@@ -46,13 +58,6 @@ export function createEditFileTool(): HarnessTool<EditFileInput> {
         return {
           ok: false,
           output: `ERROR: file not found: ${target}. Create it with write_file first.`,
-        };
-      }
-
-      if (!ctx.session.hasRead(normalizeFsPath(target))) {
-        return {
-          ok: false,
-          output: `ERROR: read-before-edit required. Read ${target} with read_file first to confirm its current contents and line numbers, then retry edit_file.`,
         };
       }
 
@@ -67,6 +72,8 @@ export function createEditFileTool(): HarnessTool<EditFileInput> {
       let fromIdx = 0;
       let toIdx = lines.length;
       let result: ReturnType<typeof applySearchReplace>;
+      let affectedRanges: Array<[number, number]> = [];
+      let rangesTruncated = false;
 
       if (hasRange) {
         if (
@@ -91,6 +98,9 @@ export function createEditFileTool(): HarnessTool<EditFileInput> {
         fromIdx = (args.start_line ?? 1) - 1;
         toIdx = Math.min(lines.length, args.end_line ?? lines.length);
         const sliceText = lines.slice(fromIdx, toIdx).join("\n");
+        const scan = searchOccurrenceRanges(sliceText, search);
+        affectedRanges = offsetRanges(scan.ranges, fromIdx);
+        rangesTruncated = scan.truncated;
         result = applySearchReplace(
           sliceText,
           search,
@@ -98,6 +108,9 @@ export function createEditFileTool(): HarnessTool<EditFileInput> {
           Boolean(args.replace_all),
         );
       } else {
+        const scan = searchOccurrenceRanges(content, search);
+        affectedRanges = scan.ranges;
+        rangesTruncated = scan.truncated;
         result = applySearchReplace(
           content,
           search,
@@ -146,6 +159,24 @@ export function createEditFileTool(): HarnessTool<EditFileInput> {
         };
       }
 
+      // Read-before-edit: the whole file, or every line range this edit touches,
+      // must have been read this session. A trailing-whitespace fallback match or
+      // an over-truncated scan cannot pin down the lines, so it needs a full read.
+      const readGuard = editReadGuardError(
+        ctx.session,
+        target,
+        "edit_file",
+        rangesTruncated || result.trimmedFallback ? [] : affectedRanges,
+        rangesTruncated
+          ? "一致箇所が多すぎて編集対象行を特定できない"
+          : result.trimmedFallback
+            ? "末尾空白を無視した近似一致のみ該当"
+            : "編集対象の行範囲が未読",
+      );
+      if (readGuard) {
+        return { ok: false, output: readGuard };
+      }
+
       const updatedContent = hasRange
         ? [
             ...lines.slice(0, fromIdx),
@@ -166,13 +197,27 @@ export function createEditFileTool(): HarnessTool<EditFileInput> {
           output: `ERROR: syntax check failed (rolled back; nothing was written): ${syntax.error}`,
         };
       }
+      const skippedNote =
+        syntax.skipped === true
+          ? `\n(注: 構文チェックはスキップされました${syntax.reason ? `: ${syntax.reason}` : ""})`
+          : "";
 
       const backupPath = await createBackup(target, ctx.rootDir);
       try {
         await fs.writeFile(target, updated, "utf8");
       } catch (err) {
-        await restoreBackup(backupPath, target).catch(() => undefined);
-        throw err;
+        // Roll back, and surface a restore failure instead of swallowing it:
+        // a file left in a half-written state must be visible to the model.
+        const writeMsg = err instanceof Error ? err.message : String(err);
+        let restoreNote = "";
+        try {
+          await restoreBackup(backupPath, target);
+        } catch (restoreErr) {
+          restoreNote = ` [警告: バックアップからの復元にも失敗しました: ${
+            restoreErr instanceof Error ? restoreErr.message : String(restoreErr)
+          }]`;
+        }
+        throw new Error(`${writeMsg}${restoreNote}`);
       }
 
       const diagnostics = getTypeScriptDiagnostics(target, ctx.rootDir);
@@ -185,6 +230,10 @@ export function createEditFileTool(): HarnessTool<EditFileInput> {
         ok: true,
         output:
           `edited ${target} (${result.replaced} replacement(s); backup: ${backupPath})` +
+          (result.trimmedFallback
+            ? " [末尾空白を無視した近似一致で適用]"
+            : "") +
+          skippedNote +
           diagnosticBlock,
       };
     },

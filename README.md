@@ -53,7 +53,8 @@ doppo [options]
 
 ## セキュリティ & キーの扱い
 
-- API キーは `~/.doppo/harness-config.json`（POSIX 環境では所有者のみ読み取り可 `0o600`）にローカル保存され、ブラウザ API レスポンスやログには一切露出しません。テレメトリ送信はありません。
+- API キーは `~/.doppo/harness-config.json`（POSIX 環境では所有者のみ読み取り可 `0o600`）にローカル保存され、ブラウザ API レスポンスやログには一切露出しません。
+  - **匿名利用統計（オプトアウト可）**: コレクター URL が設定されている場合のみ、ローカル生成の匿名 UUID・アプリバージョン・OS・Node メジャーバージョン・プロバイダ種別・ターン数のみを送信します。API キー・プロンプト・コード・ファイルパス・ワークスペース名・カスタム URL は一切収集しません。設定画面の「匿名利用統計（Telemetry）」または環境変数 `DOPPO_NO_TELEMETRY=1` / `DO_NOT_TRACK=1` でいつでも完全に無効化できます。
   - **環境変数フォールバック**: 設定ファイルにキーを保存せず、`DOPPO_API_KEY_<PROVIDER>`（例: `DOPPO_API_KEY_OPENAI` / `DOPPO_API_KEY_COMMANDCODE` / `DOPPO_API_KEY_OPENROUTER` / `DOPPO_API_KEY_GEMINI` / `DOPPO_API_KEY_DEEPSEEK`、または共通 `DOPPO_API_KEY`）からも供給できます（ファイルへは書き戻されません）。
   - ※ **Windows 注意**: Windows の NTFS では POSIX の `chmod 0o600` による権限制限が効かないため、共有 PC などでは環境変数での供給を推奨します。
 - `bash` および MCP サーバーの子プロセス環境変数は**許可リスト方式**（`PATH` / `HOME` / `USERPROFILE` / `TEMP` / `LANG` / 各種開発ランタイム変数など）で最小限のみ継承し、`GITHUB_TOKEN` / `NPM_TOKEN` / `AWS_SECRET_ACCESS_KEY` / `SSH_AUTH_SOCK` / `DOPPO_*` 等は自動的に除外されます。追加で引き継ぎたい変数がある場合は設定の `bash_env_allowlist`（配列）または MCP サーバー個別の `env` で明示指定してください。
@@ -70,8 +71,10 @@ doppo [options]
 npm run dev        # tsx watch 開発サーバ
 npm run typecheck  # TypeScript 型チェック
 npm run build      # dist/ および dist/ui/ のビルド
-npm test           # Vitest テストスイート
+npm test           # 通常の回帰テスト
 ```
+
+通常のテストは、ツールの失敗後の継続、停止と再送信、履歴の整合性、作業コピーの反映・復元を中心に、API キーなしで実行できます。回帰テストは実行経路ごとにまとめ、同じ動作を複数の層で重ねて検証する必要があるかを確認してから追加します。
 
 ## 更新履歴
 

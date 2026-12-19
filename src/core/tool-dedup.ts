@@ -69,8 +69,10 @@ export class ToolCallDeduplicator {
     this.rootDir = opts.rootDir ? path.resolve(opts.rootDir) : process.cwd();
   }
 
-  private key(toolName: string, args: unknown): string {
-    return `${toolName}::${canonicalizeArgs(args)}`;
+  keyForRead(toolName: string, args: unknown): string | null {
+    return DEDUPABLE_READ_TOOLS.has(toolName)
+      ? `${toolName}::${canonicalizeArgs(args)}`
+      : null;
   }
 
   private normalizePath(raw: string): string {
@@ -134,10 +136,8 @@ export class ToolCallDeduplicator {
   }
 
   findDuplicate(toolName: string, args: unknown, currentTurn: number): DedupLookup {
-    if (!DEDUPABLE_READ_TOOLS.has(toolName)) {
-      return { duplicate: false, turn: -1 };
-    }
-    const hit = this.seen.get(this.key(toolName, args));
+    const key = this.keyForRead(toolName, args);
+    const hit = key === null ? undefined : this.seen.get(key);
     if (!hit) {
       return { duplicate: false, turn: -1 };
     }
@@ -148,8 +148,9 @@ export class ToolCallDeduplicator {
   }
 
   record(toolName: string, args: unknown, turn: number): void {
-    if (!DEDUPABLE_READ_TOOLS.has(toolName)) return;
-    this.seen.set(this.key(toolName, args), {
+    const key = this.keyForRead(toolName, args);
+    if (key === null) return;
+    this.seen.set(key, {
       toolName,
       turn,
       paths: this.extractReadPaths(toolName, args),
