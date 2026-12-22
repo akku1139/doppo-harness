@@ -76,4 +76,38 @@ describe("model context", () => {
       }],
     });
   });
+
+  it("replays provider-signed thinking blocks and signed tool calls", () => {
+    const model = toModelMessages([
+      {
+        role: "assistant", content: "answer", calls: [], reasoning: "think",
+        reasoningProviderMetadata: { anthropic: { signature: "sig-1" } },
+      },
+      {
+        role: "assistant", content: null, reasoning: "plan",
+        reasoningProviderMetadata: { anthropic: { signature: "sig-2" } },
+        calls: [{
+          id: "c1", name: "read_file", arguments: "{}",
+          providerMetadata: { google: { thoughtSignature: "thought-1" } },
+        }],
+      },
+    ]);
+    expect(model[0]).toMatchObject({
+      role: "assistant",
+      content: [
+        { type: "reasoning", text: "think", providerOptions: { anthropic: { signature: "sig-1" } } },
+        { type: "text", text: "answer" },
+      ],
+    });
+    expect(model[1]).toMatchObject({
+      role: "assistant",
+      content: [
+        { type: "reasoning", text: "plan", providerOptions: { anthropic: { signature: "sig-2" } } },
+        {
+          type: "tool-call", toolCallId: "c1", toolName: "read_file",
+          providerOptions: { google: { thoughtSignature: "thought-1" } },
+        },
+      ],
+    });
+  });
 });

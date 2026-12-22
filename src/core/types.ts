@@ -6,6 +6,12 @@ export interface ToolCall {
   id: string;
   name: string;
   arguments: string;
+  /**
+   * Provider-specific metadata that must ride back with this call (e.g.
+   * Gemini's `google.thoughtSignature`). Dropping it makes the next request
+   * fail with a 400 on reasoning models that sign their tool calls.
+   */
+  providerMetadata?: Record<string, unknown>;
 }
 
 /** Base64-encoded image attached to a user or tool message for multimodal models. */
@@ -28,6 +34,12 @@ export type Msg =
        * the active tool loop); omitted otherwise.
        */
       reasoning?: string;
+      /**
+       * Provider-specific metadata for the reasoning block (Anthropic's
+       * `anthropic.signature` / `anthropic.redactedData`, etc.). Required to
+       * replay a thinking block verbatim; text alone cannot be sent back.
+       */
+      reasoningProviderMetadata?: Record<string, unknown>;
     }
   | {
       role: "tool";
