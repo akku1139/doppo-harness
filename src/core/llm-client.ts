@@ -364,8 +364,15 @@ export interface LlmTurnResult {
   usage: TurnUsage;
 }
 
-/** Called for each reasoning/thinking token so the UI can render it live. */
-export type ReasoningDeltaHandler = (text: string) => void;
+/**
+ * Called for each reasoning/thinking token so the UI can render it live, and
+ * for metadata-only reasoning parts (e.g. Anthropic's signature delta, which
+ * carries an empty text delta but the signature needed to replay the block).
+ */
+export type ReasoningDeltaHandler = (
+  text: string,
+  providerMetadata?: Record<string, unknown>,
+) => void;
 
 export interface LlmClient {
   streamTurn(
@@ -380,10 +387,23 @@ export interface LlmClient {
  * narrow structural type so the consumer is testable without the SDK runtime.
  */
 export type LlmStreamPart =
-  | { type: "text-delta"; text: string }
-  | { type: "reasoning-delta"; text: string }
+  | {
+      type: "text-delta";
+      text: string;
+      providerMetadata?: Record<string, unknown> | undefined;
+    }
+  | {
+      type: "reasoning-start" | "reasoning-delta" | "reasoning-end";
+      text?: string;
+      providerMetadata?: Record<string, unknown> | undefined;
+    }
   | { type: "error"; error: unknown }
-  | { type: string; text?: string; error?: unknown };
+  | {
+      type: string;
+      text?: string;
+      error?: unknown;
+      providerMetadata?: Record<string, unknown> | undefined;
+    };
 
 /**
  * Drains a stream of AI SDK parts, forwarding text and reasoning deltas to their
@@ -417,8 +437,13 @@ export async function consumeStreamParts(
       if (part.type === "text-delta" && part.text) {
         text += part.text;
         handlers.onDelta(part.text);
-      } else if (part.type === "reasoning-delta" && part.text) {
-        handlers.onReasoning?.(part.text);
+      } else if (
+        (part.type === "reasoning-start" || part.type === "reasoning-delta") &&
+        (part.text || part.providerMetadata)
+      ) {
+        // Metadata can arrive with an empty text delta (Anthropic's
+        // `signature_delta`) or on reasoning-start (redacted thinking).
+        handlers.onReasoning?.(part.text ?? "", part.providerMetadata);
       } else if (part.type === "error") {
         throw toStreamError(part.error);
       }
@@ -497,12 +522,13 @@ export function toModelMessages(
   }
   type AssistantPart =
     | { type: "text"; text: string }
-    | { type: "reasoning"; text: string }
+    | { type: "reasoning"; text: string; providerOptions?: ProviderOptions }
     | {
         type: "tool-call";
         toolCallId: string;
         toolName: string;
         input: unknown;
+        providerOptions?: ProviderOptions;
       };
   const out: ModelMessage[] = [];
   for (let i = 0; i < messages.length; i++) {
@@ -545,6 +571,21 @@ export function toModelMessages(
             out.push({ role: "assistant", content: parts });
             break;
           }
+          if (m.reasoningProviderMetadata !== undefined) {
+            // Replay the provider-signed thinking block (Anthropic signature /
+            // redacted thinking). Text alone cannot be sent back: the provider
+            // validates the signature on every follow-up.
+            const parts: AssistantPart[] = [
+              {
+                type: "reasoning",
+                text: m.reasoning ?? "",
+                providerOptions: m.reasoningProviderMetadata as ProviderOptions,
+              },
+            ];
+            if (content) parts.push({ type: "text", text: content });
+            out.push({ role: "assistant", content: parts });
+            break;
+          }
           // OpenAI-compatible providers reject an assistant message with empty
           // content and no tool calls. Such a message (including whitespace-only
           // text) carries no information, so drop it (the empty-turn nudge path
@@ -560,6 +601,12 @@ export function toModelMessages(
         // wire transform fills an empty string so presence is preserved).
         if (reasoningInScope) {
           parts.push({ type: "reasoning", text: m.reasoning ?? "" });
+        } else if (m.reasoningProviderMetadata !== undefined) {
+          parts.push({
+            type: "reasoning",
+            text: m.reasoning ?? "",
+            providerOptions: m.reasoningProviderMetadata as ProviderOptions,
+          });
         }
         if (m.content) {
           parts.push({ type: "text", text: m.content });
@@ -570,6 +617,9 @@ export function toModelMessages(
             toolCallId: c.id,
             toolName: c.name,
             input: safeParseJson(c.arguments),
+            ...(c.providerMetadata !== undefined
+              ? { providerOptions: c.providerMetadata as ProviderOptions }
+              : {}),
           });
         }
         out.push({ role: "assistant", content: parts });
@@ -859,6 +909,9 @@ export function createAiSdkLlmClient(settings: Settings): LlmClient {
           typeof tc.input === "string"
             ? tc.input
             : JSON.stringify(tc.input ?? {}),
+        ...(tc.providerMetadata !== undefined
+          ? { providerMetadata: tc.providerMetadata as Record<string, unknown> }
+          : {}),
       }));
 
       const cachedInputTokens =
