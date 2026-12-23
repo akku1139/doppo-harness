@@ -804,8 +804,15 @@ export function supportedEffortsFor(
 }
 
 /**
- * Clamps an effort to what the provider/model supports. Unknown or unsupported
- * levels become "none" so switching models never sends an invalid parameter.
+ * Clamps an effort to what the provider/model supports.
+ *
+ * An invalid/unset effort, or a model with no effort control, becomes "none".
+ * If the requested level is valid but the selected model supports only a
+ * subset (e.g. Command Code DeepSeek has no `medium`), move to the closest
+ * supported level: prefer the strongest supported level below the request
+ * (caps cost/latency), falling back to the weakest level above it only when no
+ * lower level exists. Silently resetting to "none" would leave a reasoning
+ * model on its provider default while the UI still reports the old choice.
  */
 export function coerceEffort(
   providerId: string,
@@ -815,7 +822,30 @@ export function coerceEffort(
 ): ReasoningEffort {
   if (!isReasoningEffort(effort) || effort === "none") return "none";
   const supported = supportedEffortsFor(providerId, modelId, compatProviderId);
-  return supported.includes(effort) ? effort : "none";
+  if (supported.length === 0) return "none";
+  if (supported.includes(effort)) return effort;
+
+  const ladder = EFFORTS.filter((level) => level !== "none");
+  const requestedIndex = ladder.indexOf(effort);
+  if (requestedIndex < 0) return "none";
+
+  const candidates = supported.filter(
+    (level): level is Exclude<ReasoningEffort, "none"> =>
+      level !== "none" && ladder.includes(level),
+  );
+  if (candidates.length === 0) return "none";
+
+  const indexOf = (level: Exclude<ReasoningEffort, "none">): number =>
+    ladder.indexOf(level);
+  const lower = candidates.filter((level) => indexOf(level) < requestedIndex);
+  if (lower.length > 0) {
+    return lower.reduce((best, level) =>
+      indexOf(level) > indexOf(best) ? level : best,
+    );
+  }
+  return candidates.reduce((best, level) =>
+    indexOf(level) < indexOf(best) ? level : best,
+  );
 }
 
 /**
