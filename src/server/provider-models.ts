@@ -615,8 +615,11 @@ function enrichResultWithModelsDev(
 
   let changed = false;
   const models = result.models.map((entry) => {
-    // Static catalog/fallback entries are curated and already carry doppo's
-    // effort vocabulary; only live/unknown entries need models.dev gap-filling.
+    // SCOPE: this is successful-live-response enrichment only, not a
+    // /models-failure list fallback. Static catalog/fallback entries are
+    // curated and already carry doppo's effort vocabulary; when the provider
+    // /models request fails, catalogFallback() remains the fallback and this
+    // pass intentionally leaves those non-live entries untouched.
     if (entry.source !== "live") return entry;
     const db = dbById.get(entry.id);
     if (!db) return entry;
