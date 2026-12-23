@@ -32,6 +32,8 @@ export interface FetchProviderModelsParams {
   allowPrivateNetwork: boolean;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  /** Test/override fetch for the models.dev capability DB. */
+  modelsDevFetchImpl?: typeof fetch;
 }
 
 export interface FetchProviderModelsResult {
@@ -260,7 +262,7 @@ function resolveRedirectTarget(
  * with catalog metadata. Any failure falls back to the catalog instead of
  * throwing, so callers can always render a usable model list.
  */
-export async function fetchProviderModels(
+async function fetchProviderModelsFromProvider(
   params: FetchProviderModelsParams,
 ): Promise<FetchProviderModelsResult> {
   let parsed: URL;
@@ -416,4 +418,249 @@ export async function fetchProviderModels(
   }
 
   return { models: ordered, fetched: true };
+}
+
+// ---------------------------------------------------------------------------
+// models.dev capability DB
+//
+// The provider's own /models list usually publishes ids/names/context only.
+// models.dev carries reasoning flags, effort levels and modalities for the same
+// API hosts. The provider list remains authoritative for membership; models.dev
+// only fills fields the live/catalog entry left unknown.
+// ---------------------------------------------------------------------------
+
+const MODELS_DEV_URL = "https://models.dev/api.json";
+const MODELS_DEV_TTL_MS = 60 * 60_000;
+const MODELS_DEV_NEGATIVE_TTL_MS = 5 * 60_000;
+
+type ModelsDevModel = {
+  id?: unknown;
+  name?: unknown;
+  reasoning?: unknown;
+  reasoning_options?: unknown;
+  limit?: { context?: unknown };
+};
+
+type ModelsDevProvider = {
+  id?: unknown;
+  api?: unknown;
+  models?: Record<string, ModelsDevModel>;
+};
+
+type ModelsDevSnapshot = {
+  at: number;
+  providers: Map<string, ModelsDevProvider>;
+  negative?: boolean;
+};
+
+let modelsDevCache: ModelsDevSnapshot | undefined;
+let modelsDevInFlight: Promise<ModelsDevSnapshot> | undefined;
+
+function modelsDevHostOf(baseUrl: string | undefined): string {
+  try {
+    return new URL(String(baseUrl ?? "")).host.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Finds the models.dev provider record for an API host. Host match is primary;
+ * when several records share a host (e.g. opencode.ai split by API path), the
+ * longest matching path, then the larger catalogue, wins.
+ */
+export function providerForModelsDev(
+  providers: Map<string, ModelsDevProvider>,
+  baseUrl: string | undefined,
+): ModelsDevProvider | undefined {
+  const host = modelsDevHostOf(baseUrl);
+  if (!host) return undefined;
+  const sameHost = [...providers.values()].filter(
+    (p) => modelsDevHostOf(typeof p.api === "string" ? p.api : undefined) === host,
+  );
+  if (sameHost.length <= 1) return sameHost[0];
+
+  let path = "";
+  try {
+    path = new URL(String(baseUrl ?? "")).pathname;
+  } catch {
+    path = "";
+  }
+
+  const scored = sameHost
+    .map((p) => {
+      const apiPath = (() => {
+        try {
+          return new URL(String(p.api ?? "")).pathname;
+        } catch {
+          return "";
+        }
+      })();
+      let common = 0;
+      for (
+        let i = 0;
+        i < Math.min(apiPath.length, path.length) && apiPath[i] === path[i];
+        i++
+      ) {
+        common++;
+      }
+      return {
+        p,
+        common,
+        models: p.models ? Object.keys(p.models).length : 0,
+      };
+    })
+    .sort((a, b) => b.common - a.common || b.models - a.models);
+  return scored[0]?.p ?? sameHost[0];
+}
+
+function modelsDevEfforts(model: ModelsDevModel): ReasoningEffort[] {
+  const options = Array.isArray(model.reasoning_options)
+    ? model.reasoning_options
+    : [];
+  const values = options
+    .filter(
+      (o): o is { type?: unknown; values?: unknown } =>
+        typeof o === "object" && o !== null,
+    )
+    .filter((o) => o.type === "effort")
+    .flatMap((o) => (Array.isArray(o.values) ? o.values : []))
+    .filter((v): v is string => typeof v === "string")
+    .filter(isReasoningEffort);
+  return [...new Set(values)];
+}
+
+function metaFromModelsDev(id: string, model: ModelsDevModel): ExtractedLiveModel {
+  const efforts = modelsDevEfforts(model);
+  const context = model.limit?.context;
+  return {
+    id,
+    ...(typeof model.name === "string" && model.name.trim()
+      ? { label: model.name.trim() }
+      : {}),
+    ...(typeof context === "number" && Number.isFinite(context) && context > 0
+      ? { contextWindow: Math.floor(context) }
+      : {}),
+    // undefined means "unknown": a provider/live value must be able to win.
+    ...(model.reasoning === true ? { supportsReasoning: true } : {}),
+    ...(efforts.length > 0 ? { supportedEfforts: efforts } : {}),
+  };
+}
+
+async function loadModelsDev(
+  fetchImpl: typeof fetch = fetch,
+): Promise<ModelsDevSnapshot> {
+  const now = Date.now();
+  if (
+    modelsDevCache &&
+    now - modelsDevCache.at <
+      (modelsDevCache.negative ? MODELS_DEV_NEGATIVE_TTL_MS : MODELS_DEV_TTL_MS)
+  ) {
+    return modelsDevCache;
+  }
+  if (modelsDevInFlight) return modelsDevInFlight;
+
+  const task = (async (): Promise<ModelsDevSnapshot> => {
+    try {
+      const response = await fetchImpl(MODELS_DEV_URL, {
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const json = (await response.json()) as Record<string, ModelsDevProvider>;
+      const providers = new Map<string, ModelsDevProvider>();
+      for (const [key, value] of Object.entries(json)) {
+        if (value && typeof value === "object") providers.set(key, value);
+      }
+      const snapshot: ModelsDevSnapshot = { at: Date.now(), providers };
+      modelsDevCache = snapshot;
+      return snapshot;
+    } catch {
+      // Negative-cache failures briefly so an unreachable models.dev does not
+      // add an 8s timeout to every model-list request.
+      const snapshot: ModelsDevSnapshot = {
+        at: Date.now(),
+        providers: new Map(),
+        negative: true,
+      };
+      modelsDevCache = snapshot;
+      return snapshot;
+    }
+  })();
+
+  modelsDevInFlight = task;
+  try {
+    return await task;
+  } finally {
+    modelsDevInFlight = undefined;
+  }
+}
+
+function enrichResultWithModelsDev(
+  result: FetchProviderModelsResult,
+  snapshot: ModelsDevSnapshot,
+  endpointUrl: string,
+): FetchProviderModelsResult {
+  if (snapshot.providers.size === 0) return result;
+  const provider = providerForModelsDev(snapshot.providers, endpointUrl);
+  if (!provider?.models) return result;
+
+  const dbById = new Map<string, ExtractedLiveModel>();
+  for (const [key, model] of Object.entries(provider.models)) {
+    const id = typeof model.id === "string" && model.id ? model.id : key;
+    if (!id) continue;
+    dbById.set(id, metaFromModelsDev(id, model));
+  }
+  if (dbById.size === 0) return result;
+
+  let changed = false;
+  const models = result.models.map((entry) => {
+    // Static catalog/fallback entries are curated and already carry doppo's
+    // effort vocabulary; only live/unknown entries need models.dev gap-filling.
+    if (entry.source !== "live") return entry;
+    const db = dbById.get(entry.id);
+    if (!db) return entry;
+
+    changed = true;
+    const next: FetchedModelEntry = { ...entry };
+    if (!next.label && db.label) next.label = db.label;
+    if (next.contextWindow === undefined && db.contextWindow !== undefined) {
+      next.contextWindow = db.contextWindow;
+    }
+
+    const dbEfforts = db.supportedEfforts ?? [];
+    if (next.supportedEfforts.length === 0 && dbEfforts.length > 0) {
+      next.supportedEfforts = [...dbEfforts];
+      next.supportsReasoning = true;
+    } else if (!next.supportsReasoning && db.supportsReasoning === true) {
+      next.supportsReasoning = true;
+      if (dbEfforts.length > 0) next.supportedEfforts = [...dbEfforts];
+    }
+    if (
+      next.supportsReasoning &&
+      !next.capabilities.includes("reasoning")
+    ) {
+      next.capabilities = [...next.capabilities, "reasoning"];
+    }
+    return next;
+  });
+
+  return changed ? { ...result, models } : result;
+}
+
+export async function fetchProviderModels(
+  params: FetchProviderModelsParams,
+): Promise<FetchProviderModelsResult> {
+  const modelsDevPromise = loadModelsDev(params.modelsDevFetchImpl).catch(
+    (): ModelsDevSnapshot => ({
+      at: Date.now(),
+      providers: new Map(),
+      negative: true,
+    }),
+  );
+  const [modelsDev, result] = await Promise.all([
+    modelsDevPromise,
+    fetchProviderModelsFromProvider(params),
+  ]);
+  return enrichResultWithModelsDev(result, modelsDev, params.endpointUrl);
 }
